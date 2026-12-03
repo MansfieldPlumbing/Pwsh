@@ -3045,6 +3045,30 @@ function Invoke-SelectionStep {
         throw "Minimal assembly selection produced $($selected.Count) entries; the pinned list names $($manifest.Count)."
     }
 
+    # The generated host imports this reference from the build host. Verify it
+    # against the packaged definition before publishing an APK that can only
+    # fail after NativeActivity has created the runtime.
+    $hostImage = [byte[]]$selected["$($script:ManagedNamespace).dll"].Bytes
+    $smaImage = [byte[]]$selected['System.Management.Automation.dll'].Bytes
+    $hostPe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new($hostImage, $false))
+    try {
+        $smaPe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new($smaImage, $false))
+        try {
+            $hostMetadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($hostPe)
+            $smaMetadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($smaPe)
+            $smaVersion = $smaMetadata.GetAssemblyDefinition().Version
+            foreach ($handle in $hostMetadata.AssemblyReferences) {
+                $reference = $hostMetadata.GetAssemblyReference($handle)
+                if ($hostMetadata.GetString($reference.Name) -cne 'System.Management.Automation') { continue }
+                if ($reference.Version -ne $smaVersion) {
+                    throw "The emitted Pwsh host references System.Management.Automation $($reference.Version), but the selected Android payload contains $smaVersion. Build with the PowerShell release matching the pinned SMA package."
+                }
+            }
+        }
+        finally { $smaPe.Dispose() }
+    }
+    finally { $hostPe.Dispose() }
+
     # Every ReadyToRun image is re-emitted IL-only: its IL, field data, metadata
     # and resources are kept and its native code is dropped. The PE headers
     # follow the runtime pack's own IL-only images; the first by package path

@@ -18,12 +18,20 @@ x86-64 emulator, an arm64 phone and an arm32 Google TV device and evaluates
 input; its host, terminal sessions for native programs and the general
 application surface remain gated work.
 
+Build with the Windows PowerShell 7.7.0-preview.5 release, which matches the
+pinned Android SMA package. Its assembly version is 7.7.0.5. A build under
+PowerShell 7.7.0 emitted a host reference to 7.7.0.500, so the resulting
+arm64 and arm32 APKs installed but failed before opening a runspace.
+The build checks the emitted reference against the selected Android assembly
+before writing an APK. PSC is acquiring the JNI coordinates and APK
+production mechanisms from this path.
+
 One PowerShell script. No .NET SDK, no Android SDK, no JDK, no NuGet client, no
 MSBuild, no Roslyn, no `aapt2`, no `javac`, no `d8`, no `apksigner`, no
 `zipalign`. You run `setup.ps1` and you get a signed APK.
 
 ```powershell
-pwsh -NoProfile -File .\setup.ps1 -c -Step 9 -AcceptWritePlan
+.\powershell-preview5\pwsh.exe -NoProfile -File .\setup.ps1 -c -Step 9 -AcceptWritePlan
 ```
 
 Before writing anything, the script prints its write plan: every location it
