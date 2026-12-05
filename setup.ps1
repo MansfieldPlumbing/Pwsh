@@ -1488,7 +1488,7 @@ function Read-ZipEntryBytes {
     $destination = [System.IO.MemoryStream]::new()
     try {
         $source.CopyTo($destination)
-        return $destination.ToArray()
+        return ,$destination.ToArray()
     }
     finally {
         $destination.Dispose()
@@ -3286,7 +3286,7 @@ function New-AssemblyStoreBytes {
             Write-ByteSpan -Writer $writer -Bytes $payloads[$i]
         }
         $writer.Flush()
-        return $stream.ToArray()
+        return ,$stream.ToArray()
     }
     finally {
         $writer.Dispose()
@@ -7233,7 +7233,7 @@ function New-ApkArchive {
         $writer.Write([uint16]0)
         $writer.Flush()
 
-        return $output.ToArray()
+        return ,$output.ToArray()
     }
     finally {
         $writer.Dispose()
@@ -7264,8 +7264,10 @@ function Test-ApkArchive {
             if ($actual.Length -ne $expected.Length) {
                 throw "Entry '$($entry.Name)' read back as $($actual.Length) bytes instead of $($expected.Length)."
             }
-            for ($i = 0; $i -lt $expected.Length; $i++) {
-                if ($actual[$i] -ne $expected[$i]) { throw "Entry '$($entry.Name)' differs at byte $i." }
+            if (-not [System.Linq.Enumerable]::SequenceEqual($actual, $expected)) {
+                for ($i = 0; $i -lt $expected.Length; $i++) {
+                    if ($actual[$i] -ne $expected[$i]) { throw "Entry '$($entry.Name)' differs at byte $i." }
+                }
             }
         }
     }
