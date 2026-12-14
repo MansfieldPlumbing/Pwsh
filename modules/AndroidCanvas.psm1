@@ -852,6 +852,8 @@ function Invoke-HapticFeedback {
     Remove-JavaLocalRef $decor; Remove-JavaLocalRef $window
 }
 
+$script:LooperTimers = @{}
+
 function Register-LooperTimer {
     <#
         A one-shot timer on the main looper: a timerfd (CLOCK_MONOTONIC,
@@ -860,35 +862,48 @@ function Register-LooperTimer {
         arms it, Stop-LooperTimer disarms it, and $OnElapsed runs on the main
         thread when it fires.
     #>
-    param([Parameter(Mandatory)][scriptblock] $OnElapsed)
+    param([Parameter(Mandatory)][scriptblock] $OnElapsed, [string] $Name = 'default')
+    if ($script:LooperTimers.ContainsKey($Name)) { throw "Looper timer '$Name' is already registered." }
     $libc = @{
         Create = Get-NativeExport 'libc.so' 'timerfd_create' ([int]) @([int], [int])
         SetTime = Get-NativeExport 'libc.so' 'timerfd_settime' ([int]) @([int], [int], $I, $I)
         Read = Get-NativeExport 'libc.so' 'read' $I @([int], $I, $I)
     }
     $addFd = Get-NativeExport 'libandroid.so' 'ALooper_addFd' ([int]) @($I, [int], [int], [int], $I, $I)
-    $script:Timer = @{ Libc = $libc; Fd = $libc.Create.Invoke(1, 0x800 -bor 0x80000); OnElapsed = $OnElapsed
-                       Spec = $Interop::AllocHGlobal(4 * [IntPtr]::Size); Scratch = $Interop::AllocHGlobal(8) }
-    if ($script:Timer.Fd -lt 0) { throw 'timerfd_create failed.' }
+    $fd = $libc.Create.Invoke(1, 0x800 -bor 0x80000)
+    if ($fd -lt 0) { throw 'timerfd_create failed.' }
+    $timer = @{ Libc = $libc; Fd = $fd; OnElapsed = $OnElapsed
+                Spec = $Interop::AllocHGlobal(4 * [IntPtr]::Size); Scratch = $Interop::AllocHGlobal(8) }
     $type = Get-NativeDelegateType ([int]) @([int], [int], [IntPtr])
     $onFd = { param([int] $Fd, [int] $Events, [IntPtr] $Data)
-        try { [void]$script:Timer.Libc.Read.Invoke($Fd, $script:Timer.Scratch, [IntPtr]8); & $script:Timer.OnElapsed }
+        try {
+            $timer = $script:LooperTimers[$Fd]
+            [void]$timer.Libc.Read.Invoke($Fd, $timer.Scratch, [IntPtr]8)
+            & $timer.OnElapsed
+        }
         catch { try { Write-AndroidLog ('AndroidCanvas timer: ' + $_.Exception.Message) 6 } catch { } }
         return 1 }
-    $script:Timer.Callback = [Management.Automation.LanguagePrimitives]::ConvertTo($onFd, $type)   # rooted
-    [void]$addFd.Invoke($script:Input.ForThread.Invoke(), $script:Timer.Fd, -2, 1, $Interop::GetFunctionPointerForDelegate($script:Timer.Callback), [IntPtr]::Zero)   # ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT
+    $timer.Callback = [Management.Automation.LanguagePrimitives]::ConvertTo($onFd, $type)
+    $script:LooperTimers[$Name] = $script:LooperTimers[$fd] = $timer
+    [void]$addFd.Invoke($script:Input.ForThread.Invoke(), $fd, -2, 1, $Interop::GetFunctionPointerForDelegate($timer.Callback), [IntPtr]::Zero)   # ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT
 }
 
-function Set-TimerSpec([long] $Milliseconds) {
+function Set-TimerSpec($Timer, [long] $Milliseconds) {
     # struct itimerspec { timespec it_interval; timespec it_value; }, each timespec two longs (time_t, long).
-    $p = [IntPtr]::Size; $sp = $script:Timer.Spec
+    $p = [IntPtr]::Size; $sp = $Timer.Spec
     $Interop::WriteIntPtr($sp, 0, [IntPtr]::Zero); $Interop::WriteIntPtr($sp, $p, [IntPtr]::Zero)
     $Interop::WriteIntPtr($sp, 2 * $p, [IntPtr]([long][Math]::Floor($Milliseconds / 1000)))
     $Interop::WriteIntPtr($sp, 3 * $p, [IntPtr](($Milliseconds % 1000) * 1000000))
-    [void]$script:Timer.Libc.SetTime.Invoke($script:Timer.Fd, 0, $sp, [IntPtr]::Zero)
+    [void]$Timer.Libc.SetTime.Invoke($Timer.Fd, 0, $sp, [IntPtr]::Zero)
 }
-function Start-LooperTimer { param([Parameter(Mandatory)][int] $Milliseconds) Set-TimerSpec $Milliseconds }
-function Stop-LooperTimer { if ($null -ne $script:Timer) { Set-TimerSpec 0 } }
+function Start-LooperTimer {
+    param([Parameter(Mandatory)][int] $Milliseconds, [string] $Name = 'default')
+    Set-TimerSpec $script:LooperTimers[$Name] $Milliseconds
+}
+function Stop-LooperTimer {
+    param([string] $Name = 'default')
+    if ($script:LooperTimers.ContainsKey($Name)) { Set-TimerSpec $script:LooperTimers[$Name] 0 }
+}
 
 # --- 8. Audio output ---------------------------------------------------------------------
 

@@ -898,14 +898,19 @@ function Invoke-ConsoleCompletion {
         Repeated calls with no edit in between cycle through the matches
         (-Reverse steps back). Returns the number of matches.
     #>
-    param([Parameter(Mandatory)][object] $Model, [switch] $Reverse)
+    param([Parameter(Mandatory)][object] $Model, [switch] $Reverse, [powershell] $Pipeline)
     $text = $Model.GetEditorText()
     $state = $script:Completion
     if ($null -eq $state -or $state.Applied -cne $text) {
         # Caret: scalar index to UTF-16 offset.
         $caretScalar = $Model.GetCaret(); $utf16 = 0; $k = 0
         foreach ($rune in $text.EnumerateRunes()) { if ($k -ge $caretScalar) { break }; $utf16 += $rune.Utf16SequenceLength; $k++ }
-        $result = [System.Management.Automation.CommandCompletion]::CompleteInput($text, $utf16, $null)
+        $result = if ($Pipeline) {
+            [System.Management.Automation.CommandCompletion]::CompleteInput($text, $utf16, $null, $Pipeline)
+        }
+        else {
+            [System.Management.Automation.CommandCompletion]::CompleteInput($text, $utf16, $null)
+        }
         if ($null -eq $result -or $result.CompletionMatches.Count -eq 0) { $script:Completion = $null; return 0 }
         $state = @{ Base = $text; Start = $result.ReplacementIndex; Length = $result.ReplacementLength; Matches = $result.CompletionMatches; Index = -1; Applied = $null }
     }

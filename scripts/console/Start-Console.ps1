@@ -12,6 +12,7 @@ see docs/console-host.md.
 $ErrorActionPreference = 'Stop'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'AndroidCanvas.psm1'))
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'Console.psm1'))
+Import-Module ([IO.Path]::Combine($PSScriptRoot, 'ConsoleSession.psm1'))
 Initialize-AndroidCanvas -NativeActivity $NativeActivityHandle
 # The icon font is optional until it is a pinned, shipped input.
 $global:IconFont = $null
@@ -20,6 +21,7 @@ if ([IO.File]::Exists($fontPath)) { $global:IconFont = Get-AndroidTypeface $font
 $global:IconGear = [char]::ConvertFromUtf32(0xF6AA)   # ic_fluent_settings_24_regular
 # The model exists before the first draw, so startup and the profile can write to it.
 $global:ConsoleModel = New-ConsoleModel 80 24
+$global:ConsoleSession = New-ConsoleSession
 $global:ConsoleModel.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
@@ -54,7 +56,16 @@ Register-WindowDrawHandler {
     # The settings gear, top right of the visible area.
     $gear = [float]([Math]::Max(1.3 * $ch, 48))
     $global:ConsoleGear = @{ Left = $inset.Left + $areaW - 1.4 * $gear; Top = $inset.Top; Size = $gear }
-    if ($null -ne $global:IconFont) { Add-CanvasText $Canvas $global:IconGear -X ([float]$global:ConsoleGear.Left) -Y ([float]($inset.Top + 1.05 * $gear)) -Size $gear -Color (ConvertTo-CanvasColor 0xcccccc) -Typeface $global:IconFont }
+    $global:ConsoleCancelBounds = $null
+    if ($global:ConsoleSession.Invocation) {
+        $width = 7 * $cw
+        $left = [float]([Math]::Max($inset.Left, $inset.Left + $areaW - $width))
+        $bottom = [float]($inset.Top + $gear)
+        $global:ConsoleCancelBounds = @{ Left = $left; Right = $inset.Left + $areaW; Top = $inset.Top; Bottom = $bottom }
+        Add-CanvasRect $Canvas $left $inset.Top ([float]($inset.Left + $areaW)) $bottom -Color (ConvertTo-CanvasColor 0x333333)
+        Add-CanvasText $Canvas 'Cancel' -X $left -Y ([float]($inset.Top + $ch)) -Size $textSize -Color (ConvertTo-CanvasColor 0xcccccc)
+    }
+    elseif ($null -ne $global:IconFont) { Add-CanvasText $Canvas $global:IconGear -X ([float]$global:ConsoleGear.Left) -Y ([float]($inset.Top + 1.05 * $gear)) -Size $gear -Color (ConvertTo-CanvasColor 0xcccccc) -Typeface $global:IconFont }
     # The progress row: the first row whose first cell has palette background 11.
     $progressRow = -1
     for ($r = 0; $r -lt $m.GetRows(); $r++) { $w2 = $frame[($r * $m.GetCols()) * 3 + 2]; if ((($w2 -shr 24) -band 3) -eq 1 -and ($w2 -band 0xff) -eq 11) { $progressRow = $r; break } }
@@ -98,18 +109,30 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
     $l = $global:ConsoleLayout
     @([int][Math]::Floor(($Y - $l.Top) / $l.CellH), [int][Math]::Floor(($X - $l.Left) / $l.CellW))
 }
-# Enter runs the typed command in this runspace and writes its output as text
-# (no formatting cmdlets ship yet, so objects show their ToString()).
+Register-LooperTimer -Name Command -OnElapsed {
+    if (-not $global:ConsoleSession.Invocation) { return }
+    if (Receive-ConsoleSubmission $global:ConsoleSession $global:ConsoleModel) {
+        $global:ConsoleModel.SetPrompt('PS> ')
+        if ($global:ConsoleProfileMarker) {
+            $profileMarker = $global:ConsoleProfileMarker
+            $global:ConsoleProfileMarker = $null
+            [IO.File]::Delete($profileMarker)
+        }
+    }
+    else { Start-LooperTimer -Name Command -Milliseconds 40 }
+    Request-WindowDraw
+}
+
 function global:Invoke-ConsoleCommand {
+    if ($global:ConsoleSession.Invocation) { return }
     $m = $global:ConsoleModel
     $cmd = $m.Submit()
     $m.Write('Output', "PS> $(Format-ConsoleHighlight $cmd)`n")
     if ($cmd.Trim().Length -gt 0) {
         try {
-            foreach ($o in @(& ([scriptblock]::Create($cmd)) 2>&1)) {
-                if ($o -is [System.Management.Automation.ErrorRecord]) { $m.Write('Error', "$o`n") }
-                elseif ($null -ne $o) { $m.Write('Output', "$o`n") }
-            }
+            Start-ConsoleSubmission $global:ConsoleSession -Text $cmd -Width $m.GetCols()
+            $m.SetPrompt('Running> ')
+            Start-LooperTimer -Name Command -Milliseconds 40
         }
         catch { $m.Write('Error', "$($_.Exception.Message)`n") }
     }
@@ -149,9 +172,20 @@ Register-InputHandler -Handle {
         if ($global:ConsoleKeyLog) { Write-AndroidLog ("KEY action {0} code {1} unicode {2} meta {3}" -f $Event.Action, $Event.KeyCode, $Event.Unicode, $Event.MetaState) }
         if ($Event.KeyCode -in 3, 4, 24, 25, 26, 164) { return $false }   # home, back, volume, power, mute stay with Android
         if ($Event.Action -ne 0) { return $true }                          # consume the up of keys we handle
+        if ($global:ConsoleSession.Invocation -and ($Event.KeyCode -eq 111 -or
+            ($Event.KeyCode -eq 31 -and ($Event.MetaState -band 0x1000)))) {
+            Stop-ConsoleSubmission $global:ConsoleSession
+            return $true
+        }
         switch ($Event.KeyCode) {
             { $_ -in 66, 160 } { Invoke-ConsoleCommand }                   # ENTER, NUMPAD_ENTER
-            61 { [void](Invoke-ConsoleCompletion $m -Reverse:(($Event.MetaState -band 1) -ne 0)) }   # TAB; META_SHIFT_ON 1 steps back
+            61 {
+                if (-not $global:ConsoleSession.Invocation) {
+                    $completion = [powershell]::Create($global:ConsoleSession.Runspace)
+                    try { [void](Invoke-ConsoleCompletion $m -Pipeline $completion -Reverse:(($Event.MetaState -band 1) -ne 0)) }
+                    finally { $completion.Dispose() }
+                }
+            }
             67 { $m.EditorBackspace() }                                      # DEL
             112 { $m.EditorDelete() }                                        # FORWARD_DEL
             21 { $m.EditorMove(-1) }                                         # DPAD_LEFT
@@ -166,6 +200,14 @@ Register-InputHandler -Handle {
         return $true
     }
     if ($null -eq $l) { return $true }
+    $cancel = $global:ConsoleCancelBounds
+    if ($Event.Action -eq 0 -and $null -ne $cancel -and
+        $Event.X -ge $cancel.Left -and $Event.X -lt $cancel.Right -and
+        $Event.Y -ge $cancel.Top -and $Event.Y -lt $cancel.Bottom) {
+        Stop-ConsoleSubmission $global:ConsoleSession
+        $g.Mode = 'done'
+        return $true
+    }
     # --- mouse (AINPUT_SOURCE_MOUSE 0x2002): drag selects, right click pastes, wheel scrolls ---
     if (($Event.Source -band 0x2002) -eq 0x2002) {
         switch ($Event.Action) {
@@ -305,6 +347,8 @@ foreach ($f in [IO.Directory]::GetFiles($files)) {
     if ([string]::Equals([IO.Path]::GetFileName($f), 'Profile.ps1', [StringComparison]::OrdinalIgnoreCase)) { $global:PROFILE = $f; break }
 }
 $marker = [IO.Path]::Combine($files, '.profile-running')
+$global:ConsoleSession.Runspace.SessionStateProxy.SetVariable('PROFILE', $global:PROFILE)
+$global:ConsoleProfileMarker = $null
 if ([IO.File]::Exists($marker)) {
     [IO.File]::Delete($marker)
     $global:ConsoleModel.Write('Warning', "The previous start ended while $([IO.Path]::GetFileName($global:PROFILE)) was running, so this start skipped it. Fix it, then run: . `$PROFILE`n")
@@ -313,14 +357,16 @@ if ([IO.File]::Exists($marker)) {
 elseif ([IO.File]::Exists($global:PROFILE)) {
     [IO.File]::WriteAllText($marker, '')
     try {
-        . $global:PROFILE
-        Write-AndroidLog 'CONSOLE profile ran'
+        Start-ConsoleSubmission $global:ConsoleSession -ProfilePath $global:PROFILE -Width $global:ConsoleModel.GetCols()
+        $global:ConsoleProfileMarker = $marker
+        $global:ConsoleModel.SetPrompt('Running profile> ')
+        Start-LooperTimer -Name Command -Milliseconds 40
     }
     catch {
+        [IO.File]::Delete($marker)
         $global:ConsoleModel.Write('Error', "$($_.InvocationInfo.PositionMessage)`n$($_.Exception.Message)`n")
         Write-AndroidLog "CONSOLE profile failed: $($_.Exception.GetType().FullName)"
     }
-    finally { [IO.File]::Delete($marker) }
 }
 $global:ConsoleDirty = $true
 Request-WindowDraw
