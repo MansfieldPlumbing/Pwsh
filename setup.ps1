@@ -7286,7 +7286,7 @@ function Test-ApkArchive {
 function Get-StartupScriptAssets {
     # -Startup ConsoleHost: the scripts the APK carries under assets/scripts/,
     # copied by the host into PWSH_APP_SCRIPTS (docs/work-optional-scripts.md):
-    # the console start script, the two modules it imports, and every command
+    # the console start script, the modules it imports, and every command
     # bundle under scripts/commands. Flat by file name; a duplicate name fails.
     # Hash: SHA-256 over each name, a NUL, the length and the bytes, in ordinal
     # name order. The host compares it to decide whether to copy again.
@@ -7295,6 +7295,7 @@ function Get-StartupScriptAssets {
     $files = [System.Collections.Generic.List[string]]::new()
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
+    $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
     # selects them. Adb is PC tooling: its WinUSB transport is Windows-only.

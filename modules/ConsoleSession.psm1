@@ -1,0 +1,101 @@
+# The UI owns the model. The worker owns PowerShell execution and writes to
+# PowerShell's synchronized output buffers. Only the UI drains them.
+function New-ConsoleSession {
+    $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+    $runspace = [runspacefactory]::CreateRunspace($state)
+    $runspace.ThreadOptions = 'ReuseThread'
+    try {
+        $runspace.Open()
+        # Android loads these assemblies from its mapped store by identity.
+        $assemblies = [Reflection.Assembly[]]@(
+            [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management')
+            [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility')
+            [Reflection.Assembly]::Load('Microsoft.PowerShell.Security')
+        )
+        $import = [powershell]::Create($runspace)
+        try {
+            [void]$import.AddCommand('Import-Module').AddParameter('Assembly', $assemblies).AddParameter('ErrorAction', 'Stop')
+            [void]$import.Invoke()
+        }
+        finally { $import.Dispose() }
+        $formatter = $runspace.SessionStateProxy.InvokeCommand.GetCommand('Out-String', 'Cmdlet')
+        if (-not $formatter) { throw 'The PowerShell session did not register Out-String.' }
+    }
+    catch { $runspace.Dispose(); throw }
+    @{ Runspace = $runspace; Formatter = $formatter; Invocation = $null; Result = $null; Output = $null; Stop = $null }
+}
+
+function Start-ConsoleSubmission {
+    param($Session, [string] $Text, [string] $ProfilePath, [int] $Width)
+    if ($Session.Invocation) { throw 'A console command is already running.' }
+    $pipeline = [powershell]::Create($Session.Runspace)
+    try {
+        if ($ProfilePath) {
+            [void]$pipeline.AddCommand($ProfilePath, $false)
+        }
+        else {
+            # Submit the source directly to the engine in the session's global scope.
+            [void]$pipeline.AddScript($Text, $false)
+        }
+        [void]$pipeline.AddCommand($Session.Formatter).AddParameter('Stream').AddParameter('Width', [Math]::Max(2, $Width))
+        $output = [Management.Automation.PSDataCollection[psobject]]::new()
+        try { $result = $pipeline.BeginInvoke[psobject, psobject]($null, $output) }
+        catch { $output.Dispose(); throw }
+        $Session.Invocation = $pipeline
+        $Session.Output = $output
+        $Session.Result = $result
+    }
+    catch { $pipeline.Dispose(); throw }
+}
+
+function Stop-ConsoleSubmission {
+    param($Session)
+    if ($Session.Invocation -and -not $Session.Result.IsCompleted -and -not $Session.Stop) {
+        $Session.Stop = $Session.Invocation.BeginStop($null, $null)
+    }
+}
+
+function Receive-ConsoleSubmission {
+    param($Session, $Model)
+    $pipeline = $Session.Invocation
+    if (-not $pipeline) { return $false }
+    $finished = $Session.Result.IsCompleted -and (-not $Session.Stop -or $Session.Stop.IsCompleted)
+    foreach ($line in $Session.Output.ReadAll()) {
+        $Model.Write('Output', "$line`n")
+    }
+    foreach ($errorRecord in $pipeline.Streams.Error.ReadAll()) {
+        $Model.Write('Error', "$errorRecord`n")
+    }
+    foreach ($stream in 'Warning', 'Verbose', 'Debug') {
+        foreach ($record in $pipeline.Streams.$stream.ReadAll()) {
+            $Model.Write($stream, "$($record.Message)`n")
+        }
+    }
+    foreach ($record in $pipeline.Streams.Information.ReadAll()) {
+        $Model.Write('Output', "$($record.MessageData)`n")
+    }
+    if (-not $finished) { return $false }
+    try {
+        if ($Session.Stop) { $pipeline.EndStop($Session.Stop) }
+        [void]$pipeline.EndInvoke($Session.Result)
+    }
+    catch {
+        if ($pipeline.InvocationStateInfo.State -eq 'Stopped') {
+            $Model.Write('Warning', "Command cancelled.`n")
+        }
+        else {
+            $reason = $pipeline.InvocationStateInfo.Reason
+            $position = $reason.ErrorRecord.InvocationInfo.PositionMessage
+            if ($position) { $Model.Write('Error', "$position`n") }
+            $Model.Write('Error', "$($reason.Message)`n")
+        }
+    }
+    finally {
+        $pipeline.Dispose()
+        $Session.Output.Dispose()
+        $Session.Invocation = $Session.Result = $Session.Output = $Session.Stop = $null
+    }
+    $true
+}
+
+Export-ModuleMember -Function New-ConsoleSession, Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

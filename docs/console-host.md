@@ -39,6 +39,12 @@ SMA never takes the console down. The launcher starts:
 | `Profile` | The host runs `Profile.ps1` found in the app's files directory, as proven at gate 2d; a `-Debuggable` build lets `run-as` place it | Development and probes |
 | `ConsoleHost` | The console starts by itself from scripts shipped in the APK; no `run-as`, no debuggable flag. A user `Profile.ps1`, if present, runs inside the console session like any PowerShell profile | The product |
 
+The script-based ConsoleHost uses one worker runspace for the profile and
+successive submissions. Enter submits the editor contents. PowerShell formats
+pipeline output at the current console width while Android continues to
+process input. During a command, the editor can hold the next submission.
+Tap **Cancel** or press Ctrl+C or Escape to stop the current command.
+
 Shipped scripts reach the device as described in
 [work-optional-scripts.md](work-optional-scripts.md): copied from the signed
 APK into `PWSH_APP_SCRIPTS` when the installed version changes, with
