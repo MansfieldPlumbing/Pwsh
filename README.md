@@ -18,20 +18,18 @@ x86-64 emulator, an arm64 phone and an arm32 Google TV device and evaluates
 input; its host, terminal sessions for native programs and the general
 application surface remain gated work.
 
-Build with the Windows PowerShell 7.7.0-preview.5 release, which matches the
-pinned Android SMA package. Its assembly version is 7.7.0.5. A build under
-PowerShell 7.7.0 emitted a host reference to 7.7.0.500, so the resulting
-arm64 and arm32 APKs installed but failed before opening a runspace.
-The build checks the emitted reference against the selected Android assembly
-before writing an APK. PSC is acquiring the JNI coordinates and APK
-production mechanisms from this path.
+Build with PowerShell 7.7.0 GA from a repository checkout. The manifest pins
+the PowerShell 7.7.0 packages and .NET 11.0.0 runtime. The build checks the
+emitted host's SMA reference against the Android payload before writing an APK.
+For a signed build, set `PWSH_SIGNING_KEY` to the existing local signing key
+or pass `-SigningKeyPath`.
 
 One PowerShell script. No .NET SDK, no Android SDK, no JDK, no NuGet client, no
 MSBuild, no Roslyn, no `aapt2`, no `javac`, no `d8`, no `apksigner`, no
 `zipalign`. You run `setup.ps1` and you get a signed APK.
 
 ```powershell
-.\powershell-preview5\pwsh.exe -NoProfile -File .\setup.ps1 -c -Step 9 -AcceptWritePlan
+pwsh -NoProfile -File ./setup.ps1 -Headless -Startup ConsoleHost -Step 9 -AcceptWritePlan
 ```
 
 Before writing anything, the script prints its write plan: every location it
@@ -221,7 +219,8 @@ property values the shipped one does not.
 
 Each step runs its dependencies first, so `-Step 9` is a full build.
 
-Pass `-PscPath <path-to-PSC.ps1>` to use PSC's archive writer in step 8.
+Step 8 uses the built-in archive writer by default. Pass
+`-PscPath <path-to-PSC.ps1>` to use PSC's archive writer.
 Pwsh selects the package entries and verifies the unsigned archive before
 the usual step 9 signing operation.
 
@@ -286,14 +285,11 @@ The signed APK is written to `build\dev.mansfieldplumbing.pwsh.apk` (the
 Android package name). `build\` is the only place inside the repository the
 script writes, and git ignores it. `-ApkPath` puts the APK elsewhere. Every
 intermediate artifact stays in memory; `-KeepIntermediates` writes them to
-`build\` for inspection. The signing key and package cache never go inside
-the repository and default to per-user data:
-`%LOCALAPPDATA%\Pwsh` on Windows, the Library folders on macOS, and the XDG
-data and cache directories on Linux.
-`-OutputDirectory`, `-SigningKeyPath` and `-CacheDirectory` override them.
-Packages stay in memory unless `-Packages Folder` is chosen. The APK signing
-key is created once and reused, because Android refuses to upgrade an
-installed app whose signer changed.
+`build\` for inspection. Keep the existing signing key and the package
+cache outside the checkout. Use `-OutputDirectory` for intermediates and
+`-CacheDirectory` for cached packages. Packages stay in memory unless
+`-Packages Folder` is chosen. Reuse the signing key so Android can upgrade
+an installed app.
 
 `lib/` also holds C# files from `dotnet/android`. They are upstream producer
 references, read to confirm a format. They are never compiled, imported, or
