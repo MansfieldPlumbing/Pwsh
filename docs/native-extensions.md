@@ -98,8 +98,21 @@ launch, I/O and cancellation against the signed APK used for the test.
 
 The upstream ARM64 Linux musl release is a candidate for a later admission
 check. `codex exec` accepts input on stdin and sends progress to stderr.
-With `--json`, it emits JSON Lines on stdout. These interfaces make an
-initial Codex check possible over redirected I/O. Keep Codex's sandbox and
+With `--json`, it emits JSON Lines on stdout. Once the executable is
+installed as `libpwsh-tool-codex.so`, run the following with an existing
+checkout from the device. The trailing `-` tells Codex to read the prompt
+from stdin. The launcher sends the text and closes stdin.
+
+```powershell
+Invoke-PwshNative codex -ArgumentList @('exec', '--ephemeral', '--json', '--sandbox', 'read-only', '-C', $Checkout, '-') `
+    -InputText 'Reply with PWSH_CODEX_STDIO_OK. Do not call tools.' -Stderr Information
+$LASTEXITCODE
+```
+
+`-Stderr Information` keeps routine Codex diagnostics in the PowerShell
+information stream, tagged `PwshNativeStderr`. Each stdout line stays
+intact across reads. The launcher reports an error if a single line exceeds
+its 8,388,608-character limit. Keep Codex's sandbox and
 approval configuration in effect, and qualify its helper binaries,
 working directory, DNS, TLS and authentication on Android before claiming
 it runs. [Noninteractive mode](https://developers.openai.com/codex/noninteractive)

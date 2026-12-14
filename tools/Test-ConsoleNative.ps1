@@ -146,6 +146,26 @@ try {
     Write-Output 'PASS argv, partial stdin writes, independent UTF-8 output and normal exit'
 
     $state = New-NativeTestState
+    $event = '{"type":"item.completed","text":"' + ('x' * 70000) + '"}'
+    $bytes = [Text.Encoding]::UTF8.GetBytes($event + "`n" + '{"type":"turn.completed"}' + "`n")
+    for ($i = 0; $i -lt $bytes.Length; $i += 4096) {
+        $count = [Math]::Min(4096, $bytes.Length - $i)
+        $chunk = [byte[]]::new($count)
+        [Array]::Copy($bytes, $i, $chunk, 0, $count)
+        $state.Streams[12].Enqueue($chunk)
+    }
+    $state.Streams[14].Enqueue([Text.Encoding]::UTF8.GetBytes("progress on stderr`n"))
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress $environmentAddress) -Force
+    $output = @(Invoke-PwshNative stdio -InputText 'prompt' -Stderr Information -ErrorAction Stop -InformationVariable diagnostics)
+    if ($output.Count -ne 2 -or $output[0] -cne $event -or $output[1] -cne '{"type":"turn.completed"}' -or
+        $diagnostics.Count -ne 1 -or $diagnostics[0].MessageData -cne 'progress on stderr' -or
+        $diagnostics[0].Tags -notcontains 'PwshNativeStderr' -or $LASTEXITCODE -ne 7 -or $state.Killed) {
+        throw 'The JSON Lines or stderr information stream changed during redirected I/O.'
+    }
+    Assert-ResourcesReleased $state
+    Write-Output 'PASS large JSON Lines stay intact and stderr progress stays separate'
+
+    $state = New-NativeTestState
     $state.SpawnError = 13
     Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress $environmentAddress) -Force
     try { Invoke-PwshNative stdio; throw 'Spawn failure was not reported.' }

@@ -71,23 +71,34 @@ function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
     }
 }
 
-function Write-NativeText($Reader, [byte[]] $Bytes, [int] $Length, [bool] $End, $Cmdlet) {
-    $charCount = $Reader.Decoder.GetChars($Bytes, 0, $Length, $Reader.Chars, 0, $End)
-    [void]$Reader.Line.Append($Reader.Chars, 0, $charCount)
-    $lines = $Reader.Line.ToString().Split("`n")
+function Publish-NativeLine($Reader, $Cmdlet) {
+    $line = $Reader.Line.ToString().TrimEnd("`r")
     [void]$Reader.Line.Clear()
-    for ($i = 0; $i -lt $lines.Length; $i++) {
-        $last = $i -eq $lines.Length - 1
-        $line = $lines[$i]
-        if ($last -and -not $End -and $line.Length -lt 65536) { [void]$Reader.Line.Append($line); break }
-        if ($last -and $line.Length -eq 0) { break }
-        $line = $line.TrimEnd("`r")
-        if ($Reader.Error) {
+    switch ($Reader.Stream) {
+        'Error' {
             $Cmdlet.WriteError([Management.Automation.ErrorRecord]::new(
                 [Exception]::new($line), 'NativeStderr', 'NotSpecified', $null))
         }
-        else { $Cmdlet.WriteObject($line) }
+        'Information' { $Cmdlet.WriteInformation($line, [string[]]@('PwshNativeStderr')) }
+        'Output' { $Cmdlet.WriteObject($line) }
     }
+}
+
+function Write-NativeText($Reader, [byte[]] $Bytes, [int] $Length, [bool] $End, $Cmdlet) {
+    $charCount = $Reader.Decoder.GetChars($Bytes, 0, $Length, $Reader.Chars, 0, $End)
+    $offset = 0
+    while ($offset -lt $charCount) {
+        $newline = [Array]::IndexOf[char]($Reader.Chars, [char]10, $offset, $charCount - $offset)
+        $count = if ($newline -lt 0) { $charCount - $offset } else { $newline - $offset }
+        if ($Reader.Line.Length + $count -gt 8MB) {
+            throw [IO.InvalidDataException]::new('A native output line exceeded 8,388,608 characters.')
+        }
+        [void]$Reader.Line.Append($Reader.Chars, $offset, $count)
+        if ($newline -lt 0) { break }
+        Publish-NativeLine $Reader $Cmdlet
+        $offset = $newline + 1
+    }
+    if ($End -and $Reader.Line.Length) { Publish-NativeLine $Reader $Cmdlet }
 }
 
 function Invoke-PwshNative {
@@ -98,7 +109,8 @@ function Invoke-PwshNative {
     param(
         [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z0-9][a-z0-9-]{0,47}\z' })][string] $Name,
         [string[]] $ArgumentList = @(),
-        [AllowEmptyString()][string] $InputText = ''
+        [AllowEmptyString()][string] $InputText = '',
+        [ValidateSet('Error', 'Information')][string] $Stderr = 'Error'
     )
     $native = $script:Native
     $m = $script:Marshal
@@ -111,9 +123,9 @@ function Invoke-PwshNative {
     $inputBytes = [Text.Encoding]::UTF8.GetBytes($InputText)
     $inputOffset = 0
     $buffer = [byte[]]::new(4096)
-    $readers = foreach ($fd in 1, 2) {
+    $readers = foreach ($stream in 'Output', $Stderr) {
         @{ Decoder = [Text.Encoding]::UTF8.GetDecoder(); Chars = [char[]]::new(4097)
-           Line = [Text.StringBuilder]::new(); Error = $fd -eq 2 }
+           Line = [Text.StringBuilder]::new(); Stream = $stream }
     }
     try {
         $memory = $m::AllocHGlobal(4100)
