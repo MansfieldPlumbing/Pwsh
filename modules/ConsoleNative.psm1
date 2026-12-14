@@ -22,8 +22,8 @@ function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
     try {
         $memory = $m::AllocHGlobal(2 * $word + 8)
         $actions = $memory
-        $attr = $memory + $word
-        $scratch = $attr + $word
+        $attr = [IntPtr]::Add($memory, $word)
+        $scratch = [IntPtr]::Add($attr, $word)
         Assert-SpawnResult ($native.ActionsInit.Invoke($actions)) 'posix_spawn_file_actions_init'
         $actionsReady = $true
         Assert-SpawnResult ($native.AttrInit.Invoke($attr)) 'posix_spawnattr_init'
@@ -117,7 +117,7 @@ function Invoke-PwshNative {
     }
     try {
         $memory = $m::AllocHGlobal(4100)
-        $status = $memory + 4096
+        $status = [IntPtr]::Add($memory, 4096)
         Start-InstalledProcess $child $path $ArgumentList
         while (-not $reaped -or $child.Fds[1] -ge 0 -or $child.Fds[2] -ge 0) {
             $worked = $false

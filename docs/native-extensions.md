@@ -77,6 +77,10 @@ passes the arguments directly to bionic `posix_spawn`. Stdio is redirected
 through Unix stream sockets. The worker sends the provided UTF-8 input
 followed by EOF and drains stdout and stderr independently.
 
+On the build host, run `./tools/Test-ConsoleNative.ps1` to check argument
+marshalling, partial writes, split UTF-8 output, exit status and resource
+cleanup using simulated bionic calls.
+
 Run the following from the console on the signed build.
 
 ```powershell
