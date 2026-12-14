@@ -2091,6 +2091,408 @@ function New-FindProfileMethod {
     [pscustomobject]@{ Method = $findProfileMethod; GetFiles = $getFiles; GetFileName = $getFileName }
 }
 
+function Add-RecoverySupportMethods {
+    # Recovery's CoreLib floor. JNI signatures come from the pinned jni.h;
+    # Java member descriptors below follow frameworks/base 299fe6f5 and the
+    # pre-removal recovery implementation at 0804758. All public entrypoints
+    # are called on the NativeActivity's main thread, inside a local frame.
+    param([Reflection.Emit.ModuleBuilder] $Module)
+    $owner = $Module.DefineType('Dev.MansfieldPlumbing.Pwsh.RecoveryJni',
+        [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
+    $attributes = [Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $raw = @{}
+    $declarations = @(
+        @{ Name='FindClass'; Return=[IntPtr]; Types=@([IntPtr],[string]) },
+        @{ Name='GetObjectClass'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='GetMethodID'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[string],[string]) },
+        @{ Name='GetStaticMethodID'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[string],[string]) },
+        @{ Name='CallObjectMethodA'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='CallIntMethodA'; Return=[int]; Types=@([IntPtr],[IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='CallVoidMethodA'; Return=[void]; Types=@([IntPtr],[IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='CallStaticObjectMethodA'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='NewObjectA'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='PushLocalFrame'; Return=[int]; Types=@([IntPtr],[int]) },
+        @{ Name='PopLocalFrame'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='NewGlobalRef'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='DeleteGlobalRef'; Return=[void]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='DeleteLocalRef'; Return=[void]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='ExceptionCheck'; Return=[byte]; Types=@([IntPtr]) },
+        @{ Name='ExceptionClear'; Return=[void]; Types=@([IntPtr]) },
+        @{ Name='NewString'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[int]) },
+        @{ Name='GetStringLength'; Return=[int]; Types=@([IntPtr],[IntPtr]) },
+        @{ Name='GetStringChars'; Return=[IntPtr]; Types=@([IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='ReleaseStringChars'; Return=[void]; Types=@([IntPtr],[IntPtr],[IntPtr]) },
+        @{ Name='NewObjectArray'; Return=[IntPtr]; Types=@([IntPtr],[int],[IntPtr],[IntPtr]) },
+        @{ Name='SetObjectArrayElement'; Return=[void]; Types=@([IntPtr],[IntPtr],[int],[IntPtr]) }
+        @{ Name='NewByteArray'; Return=[IntPtr]; Types=@([IntPtr],[int]) },
+        @{ Name='GetByteArrayRegion'; Return=[void]; Types=@([IntPtr],[IntPtr],[int],[int],[IntPtr]) }
+    )
+    foreach ($declaration in $declarations) {
+        if (-not $script:JniFunctionTable.Contains($declaration.Name)) { throw "JNI header lacks $($declaration.Name)." }
+        $method = $owner.DefineMethod($declaration.Name, $attributes, $declaration.Return, [type[]]$declaration.Types)
+        $il = $method.GetILGenerator()
+        # Strings in these declarations are JNI names/descriptors (ASCII),
+        # explicitly marshal them; calli has no P/Invoke string marshaler.
+        $strings = @{}
+        for ($index=0; $index -lt $declaration.Types.Count; $index++) {
+            if ($declaration.Types[$index] -eq [string]) {
+                $local = $il.DeclareLocal([IntPtr]); $strings[$index] = $local
+                $il.Emit([Reflection.Emit.OpCodes]::Ldarg,[int16]$index)
+                $il.Emit([Reflection.Emit.OpCodes]::Call,[Runtime.InteropServices.Marshal].GetMethod('StringToCoTaskMemUTF8',[type[]]@([string])))
+                $il.Emit([Reflection.Emit.OpCodes]::Stloc,$local)
+            }
+        }
+        $returnLocal = if ($declaration.Return -ne [void]) { $il.DeclareLocal($declaration.Return) }
+        if ($strings.Count) { [void]$il.BeginExceptionBlock() }
+        for ($index=0; $index -lt $declaration.Types.Count; $index++) {
+            if ($strings.ContainsKey($index)) { $il.Emit([Reflection.Emit.OpCodes]::Ldloc,$strings[$index]) }
+            else { $il.Emit([Reflection.Emit.OpCodes]::Ldarg,[int16]$index) }
+        }
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Call,[Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr',[type[]]@([IntPtr],[int])))
+        $il.Emit([Reflection.Emit.OpCodes]::Call,[IntPtr].GetProperty('Size').GetMethod)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4,[int]$script:JniFunctionTable[$declaration.Name])
+        $il.Emit([Reflection.Emit.OpCodes]::Mul)
+        $il.Emit([Reflection.Emit.OpCodes]::Call,[Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr',[type[]]@([IntPtr],[int])))
+        $nativeTypes = [type[]]@($declaration.Types | ForEach-Object { if ($_ -eq [string]) { [IntPtr] } else { $_ } })
+        $il.EmitCalli([Reflection.Emit.OpCodes]::Calli,[Runtime.InteropServices.CallingConvention]::Cdecl,$declaration.Return,$nativeTypes)
+        if ($returnLocal) { $il.Emit([Reflection.Emit.OpCodes]::Stloc,$returnLocal) }
+        if ($strings.Count) {
+            $il.BeginFinallyBlock()
+            foreach ($local in $strings.Values) {
+                $il.Emit([Reflection.Emit.OpCodes]::Ldloc,$local)
+                $il.Emit([Reflection.Emit.OpCodes]::Call,[Runtime.InteropServices.Marshal].GetMethod('FreeCoTaskMem',[type[]]@([IntPtr])))
+            }
+            $il.EndExceptionBlock()
+        }
+        if ($returnLocal) { $il.Emit([Reflection.Emit.OpCodes]::Ldloc,$returnLocal) }
+        $il.Emit([Reflection.Emit.OpCodes]::Ret)
+        $raw[$declaration.Name] = $method
+    }
+    $env = [Linq.Expressions.Expression]::Parameter([IntPtr],'env')
+    $zero = [Linq.Expressions.Expression]::Default([IntPtr])
+    $check = Add-PersistedMethod $owner 'Check' $attributes ([void]) @([IntPtr]) ([Action[IntPtr]]) @($env) (
+        [Linq.Expressions.Expression]::IfThen(
+            [Linq.Expressions.Expression]::NotEqual((New-StaticCall $raw.ExceptionCheck @($env)),(New-ClrConstant ([byte]0) ([byte]))),
+            (New-ClrBlock @() @(
+                (New-StaticCall $raw.ExceptionClear @($env)),
+                [Linq.Expressions.Expression]::Throw((New-ClrNew ([InvalidOperationException].GetConstructor([type[]]@([string]))) @(
+                    (New-ClrConstant 'Java call failed in recovery.' ([string])))))))))
+    $methods = @{ Raw=$raw; Check=$check; Owner=$owner }
+    foreach ($operation in @(
+        @{ Name='Object'; Raw='CallObjectMethodA'; Return=[IntPtr]; Static=$false; New=$false },
+        @{ Name='Int'; Raw='CallIntMethodA'; Return=[int]; Static=$false; New=$false },
+        @{ Name='Void'; Raw='CallVoidMethodA'; Return=[void]; Static=$false; New=$false },
+        @{ Name='New'; Raw='NewObjectA'; Return=[IntPtr]; Static=$false; New=$true },
+        @{ Name='StaticObject'; Raw='CallStaticObjectMethodA'; Return=[IntPtr]; Static=$true; New=$true }
+    )) {
+        $targetType = if ($operation.New) { [string] } else { [IntPtr] }
+        $target = [Linq.Expressions.Expression]::Parameter($targetType,'target')
+        $name = [Linq.Expressions.Expression]::Parameter([string],'name')
+        $descriptor = [Linq.Expressions.Expression]::Parameter([string],'descriptor')
+        $values = [Linq.Expressions.Expression]::Parameter([long[]],'values')
+        $clazz = [Linq.Expressions.Expression]::Variable([IntPtr],'clazz')
+        $member = [Linq.Expressions.Expression]::Variable([IntPtr],'member')
+        $buffer = [Linq.Expressions.Expression]::Variable([IntPtr],'buffer')
+        $indexVar = [Linq.Expressions.Expression]::Variable([int],'index')
+        $result = if ($operation.Return -ne [void]) { [Linq.Expressions.Expression]::Variable($operation.Return,'result') }
+        $length = [Linq.Expressions.Expression]::ArrayLength($values)
+        $done = [Linq.Expressions.Expression]::Label('done')
+        $pack = [Linq.Expressions.Expression]::Loop((New-ClrBlock @() @(
+            [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::GreaterThanOrEqual($indexVar,$length),[Linq.Expressions.Expression]::Break($done)),
+            (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'WriteInt64' @([IntPtr],[int],[long])) @(
+                $buffer,[Linq.Expressions.Expression]::Multiply($indexVar,(New-ClrConstant 8 ([int]))),[Linq.Expressions.Expression]::ArrayIndex($values,$indexVar))),
+            [Linq.Expressions.Expression]::PostIncrementAssign($indexVar))), $done)
+        $call = New-StaticCall $raw[$operation.Raw] @($env,$(if($operation.New){$clazz}else{$target}),$member,$buffer)
+        $steps = @(
+            (New-ClrAssign $clazz $(if($operation.New){New-StaticCall $raw.FindClass @($env,$target)}else{New-StaticCall $raw.GetObjectClass @($env,$target)})),
+            (New-StaticCall $check @($env)),
+            (New-ClrAssign $member (New-StaticCall $raw[$(if($operation.Static){'GetStaticMethodID'}else{'GetMethodID'})] @($env,$clazz,$name,$descriptor))),
+            (New-StaticCall $check @($env)),
+            (New-ClrAssign $buffer (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'AllocHGlobal' @([int])) @(
+                [Linq.Expressions.Expression]::Multiply($length,(New-ClrConstant 8 ([int])))))),
+            $pack,
+            $(if($result){New-ClrAssign $result $call}else{$call}),
+            (New-StaticCall $check @($env)))
+        $cleanup = New-ClrBlock @() @(
+            (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'FreeHGlobal' @([IntPtr])) @($buffer)),
+            [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::NotEqual($clazz,$zero),(New-StaticCall $raw.DeleteLocalRef @($env,$clazz))))
+        $body = New-ClrBlock (@($clazz,$member,$buffer,$indexVar)+$(if($result){@($result)}else{@()})) @(
+            [Linq.Expressions.Expression]::TryFinally((New-ClrBlock @() ($steps+@([Linq.Expressions.Expression]::Empty()))),$cleanup),
+            $(if($result){$result}else{[Linq.Expressions.Expression]::Empty()}))
+        $types = [type[]]@([IntPtr],$targetType,[string],[string],[long[]])
+        $delegateType = if($operation.Return -eq [void]){[Action``5].MakeGenericType($types)}else{[Func``6].MakeGenericType([type[]](@($types)+@($operation.Return)))}
+        $methods[$operation.Name] = Add-PersistedMethod $owner $operation.Name $attributes $operation.Return $types $delegateType @($env,$target,$name,$descriptor,$values) $body
+    }
+    $text = [Linq.Expressions.Expression]::Parameter([string],'text')
+    $chars = [Linq.Expressions.Expression]::Variable([IntPtr],'chars')
+    $methods.String = Add-PersistedMethod $owner 'String' $attributes ([IntPtr]) @([IntPtr],[string]) ([Func[IntPtr,string,IntPtr]]) @($env,$text) (
+        New-ClrBlock @($chars) @(
+            (New-ClrAssign $chars (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'StringToHGlobalUni' @([string])) @($text))),
+            [Linq.Expressions.Expression]::TryFinally(
+                (New-StaticCall $raw.NewString @($env,$chars,(New-ClrProperty $text (Get-ExactProperty ([string]) 'Length')))),
+                (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'FreeHGlobal' @([IntPtr])) @($chars)))))
+    $javaString = [Linq.Expressions.Expression]::Parameter([IntPtr],'javaString')
+    $lengthVar = [Linq.Expressions.Expression]::Variable([int],'length')
+    $methods.Text = Add-PersistedMethod $owner 'Text' $attributes ([string]) @([IntPtr],[IntPtr]) ([Func[IntPtr,IntPtr,string]]) @($env,$javaString) (
+        New-ClrBlock @($chars,$lengthVar) @(
+            (New-ClrAssign $lengthVar (New-StaticCall $raw.GetStringLength @($env,$javaString))),
+            (New-StaticCall $check @($env)),
+            (New-ClrAssign $chars (New-StaticCall $raw.GetStringChars @($env,$javaString,$zero))),
+            (New-StaticCall $check @($env)),
+            [Linq.Expressions.Expression]::TryFinally(
+                (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'PtrToStringUni' @([IntPtr],[int])) @($chars,$lengthVar)),
+                (New-StaticCall $raw.ReleaseStringChars @($env,$javaString,$chars)))))
+    [void]$owner.CreateType()
+    $methods
+}
+
+function Add-DocumentProviderMethods {
+    # Android InputStream -> owned CoreLib Stream. Reads are bounded JNI array
+    # transfers, not interpreted per-byte operations. Provider streams close
+    # once; their global reference is released even when Java close fails.
+    param([Reflection.Emit.ModuleBuilder] $Module, [hashtable] $Jni)
+    $static = [Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $utility = $Module.DefineType('Dev.MansfieldPlumbing.Pwsh.DocumentStreams',
+        [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
+    $env = [Linq.Expressions.Expression]::Parameter([IntPtr],'env')
+    $source = [Linq.Expressions.Expression]::Parameter([IntPtr],'source')
+    $buffer = [Linq.Expressions.Expression]::Parameter([byte[]],'buffer')
+    $offset = [Linq.Expressions.Expression]::Parameter([int],'offset')
+    $count = [Linq.Expressions.Expression]::Parameter([int],'count')
+    $array = [Linq.Expressions.Expression]::Variable([IntPtr],'array')
+    $readCount = [Linq.Expressions.Expression]::Variable([int],'readCount')
+    $pin = [Linq.Expressions.Expression]::Variable([Runtime.InteropServices.GCHandle],'pin')
+    $values = [Linq.Expressions.Expression]::NewArrayInit([long],[Linq.Expressions.Expression[]]@(
+        [Linq.Expressions.Expression]::Convert($array,[long]),(New-ClrConstant ([long]0) ([long])),[Linq.Expressions.Expression]::Convert($count,[long])))
+    $readBody = New-ClrBlock @($array,$readCount,$pin) @(
+        [Linq.Expressions.Expression]::IfThen(
+            [Linq.Expressions.Expression]::OrElse([Linq.Expressions.Expression]::LessThan($offset,(New-ClrConstant 0 ([int]))),
+                [Linq.Expressions.Expression]::OrElse([Linq.Expressions.Expression]::LessThan($count,(New-ClrConstant 0 ([int]))),
+                    [Linq.Expressions.Expression]::GreaterThan($offset,[Linq.Expressions.Expression]::Subtract([Linq.Expressions.Expression]::ArrayLength($buffer),$count)))),
+            [Linq.Expressions.Expression]::Throw((New-ClrNew ([ArgumentOutOfRangeException].GetConstructor([type[]]@([string]))) @((New-ClrConstant 'offset/count' ([string])))))),
+        (New-ClrAssign $count (New-StaticCall (Get-ExactMethod ([Math]) 'Min' @([int],[int])) @($count,(New-ClrConstant 65536 ([int]))))),
+        (New-ClrAssign $array (New-StaticCall $Jni.Raw.NewByteArray @($env,$count))),
+        (New-StaticCall $Jni.Check @($env)),
+        [Linq.Expressions.Expression]::TryFinally((New-ClrBlock @() @(
+            (New-ClrAssign $readCount (New-StaticCall $Jni.Int @($env,$source,(New-ClrConstant 'read' ([string])),(New-ClrConstant '([BII)I' ([string])),$values))),
+            [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::GreaterThan($readCount,(New-ClrConstant 0 ([int]))),
+                (New-ClrBlock @() @(
+                    [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::GreaterThan($readCount,$count),
+                        [Linq.Expressions.Expression]::Throw((New-ClrNew ([IO.IOException].GetConstructor([type[]]@([string]))) @((New-ClrConstant 'Provider returned an invalid read length.' ([string])))))),
+                    (New-ClrAssign $pin (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.GCHandle]) 'Alloc' @([object],[Runtime.InteropServices.GCHandleType])) @(
+                        [Linq.Expressions.Expression]::Convert($buffer,[object]),(New-ClrConstant ([Runtime.InteropServices.GCHandleType]::Pinned) ([Runtime.InteropServices.GCHandleType]))))),
+                    [Linq.Expressions.Expression]::TryFinally((New-ClrBlock @() @(
+                        (New-StaticCall $Jni.Raw.GetByteArrayRegion @($env,$array,(New-ClrConstant 0 ([int])),$readCount,
+                            (New-StaticCall (Get-ExactMethod ([IntPtr]) 'Add' @([IntPtr],[int])) @((New-ClrCall $pin (Get-ExactMethod ([Runtime.InteropServices.GCHandle]) 'AddrOfPinnedObject' @())),$offset)))),
+                        (New-StaticCall $Jni.Check @($env)))),(New-ClrCall $pin (Get-ExactMethod ([Runtime.InteropServices.GCHandle]) 'Free' @())))))),
+            (New-StaticCall (Get-ExactMethod ([Math]) 'Max' @([int],[int])) @($readCount,(New-ClrConstant 0 ([int])))))),
+            (New-StaticCall $Jni.Raw.DeleteLocalRef @($env,$array))))
+    $read = Add-PersistedMethod $utility 'Read' $static ([int]) @([IntPtr],[IntPtr],[byte[]],[int],[int]) ([Func[IntPtr,IntPtr,byte[],int,int,int]]) @($env,$source,$buffer,$offset,$count) $readBody
+    $close = Add-PersistedMethod $utility 'Close' $static ([void]) @([IntPtr],[IntPtr]) ([Action[IntPtr,IntPtr]]) @($env,$source) (
+        [Linq.Expressions.Expression]::TryFinally(
+            (New-StaticCall $Jni.Void @($env,$source,(New-ClrConstant 'close' ([string])),(New-ClrConstant '()V' ([string])),[Linq.Expressions.Expression]::NewArrayInit([long],[Linq.Expressions.Expression[]]@()))),
+            (New-StaticCall $Jni.Raw.DeleteGlobalRef @($env,$source))))
+    [void]$utility.CreateType()
+    $type = $Module.DefineType('Dev.MansfieldPlumbing.Pwsh.DocumentInputStream',[Reflection.TypeAttributes]'NotPublic,Sealed,Class',[IO.Stream])
+    $envField = $type.DefineField('_env',[IntPtr],[Reflection.FieldAttributes]::Private)
+    $sourceField = $type.DefineField('_source',[IntPtr],[Reflection.FieldAttributes]::Private)
+    $threadField = $type.DefineField('_thread',[int],[Reflection.FieldAttributes]::Private)
+    $ctor = $type.DefineConstructor([Reflection.MethodAttributes]::Public,[Reflection.CallingConventions]::Standard,[type[]]@([IntPtr],[IntPtr]))
+    $il=$ctor.GetILGenerator()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+    $il.Emit([Reflection.Emit.OpCodes]::Call,[IO.Stream].GetConstructor([Reflection.BindingFlags]'Instance,NonPublic',$null,[type[]]@(),$null))
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldarg_1);$il.Emit([Reflection.Emit.OpCodes]::Stfld,$envField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldarg_2);$il.Emit([Reflection.Emit.OpCodes]::Stfld,$sourceField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Call,[Environment].GetProperty('CurrentManagedThreadId').GetMethod);$il.Emit([Reflection.Emit.OpCodes]::Stfld,$threadField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ret)
+    $guard = $type.DefineMethod('CheckThread',[Reflection.MethodAttributes]::Private,[void],[type[]]@())
+    $il=$guard.GetILGenerator();$valid=$il.DefineLabel()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$threadField)
+    $il.Emit([Reflection.Emit.OpCodes]::Call,[Environment].GetProperty('CurrentManagedThreadId').GetMethod)
+    $il.Emit([Reflection.Emit.OpCodes]::Beq,$valid)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldstr,'Provider stream belongs to the activity thread.')
+    $il.Emit([Reflection.Emit.OpCodes]::Newobj,[InvalidOperationException].GetConstructor([type[]]@([string])));$il.Emit([Reflection.Emit.OpCodes]::Throw)
+    $il.MarkLabel($valid);$il.Emit([Reflection.Emit.OpCodes]::Ret)
+    $virtual=[Reflection.MethodAttributes]'Public,Virtual,HideBySig'
+    foreach($name in @('CanRead','CanSeek','CanWrite','Length','Position')) {
+        $base=[IO.Stream].GetProperty($name).GetMethod
+        $method=$type.DefineMethod($base.Name,$virtual -bor [Reflection.MethodAttributes]::SpecialName,$base.ReturnType,[type[]]@())
+        $il=$method.GetILGenerator()
+        if($name -eq 'CanRead') { $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$sourceField);$il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0);$il.Emit([Reflection.Emit.OpCodes]::Conv_I);$il.Emit([Reflection.Emit.OpCodes]::Cgt_Un) }
+        elseif($name -in @('CanSeek','CanWrite')) { $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0) }
+        else { $il.Emit([Reflection.Emit.OpCodes]::Newobj,[NotSupportedException].GetConstructor([type[]]@()));$il.Emit([Reflection.Emit.OpCodes]::Throw) }
+        $il.Emit([Reflection.Emit.OpCodes]::Ret);$type.DefineMethodOverride($method,$base)
+    }
+    foreach($base in @([IO.Stream].GetProperty('Position').SetMethod,[IO.Stream].GetMethod('Seek'),[IO.Stream].GetMethod('SetLength'),[IO.Stream].GetMethod('Write',[type[]]@([byte[]],[int],[int])))) {
+        $method=$type.DefineMethod($base.Name,$virtual,$base.ReturnType,[type[]]@($base.GetParameters().ParameterType))
+        $il=$method.GetILGenerator();$il.Emit([Reflection.Emit.OpCodes]::Newobj,[NotSupportedException].GetConstructor([type[]]@()));$il.Emit([Reflection.Emit.OpCodes]::Throw)
+        $type.DefineMethodOverride($method,$base)
+    }
+    $flush=$type.DefineMethod('Flush',$virtual,[void],[type[]]@());$flush.GetILGenerator().Emit([Reflection.Emit.OpCodes]::Ret);$type.DefineMethodOverride($flush,[IO.Stream].GetMethod('Flush'))
+    $method=$type.DefineMethod('Read',$virtual,[int],[type[]]@([byte[]],[int],[int]));$il=$method.GetILGenerator()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Call,$guard)
+    $notDisposed=$il.DefineLabel();$il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$sourceField);$il.Emit([Reflection.Emit.OpCodes]::Brtrue,$notDisposed)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldstr,'DocumentInputStream');$il.Emit([Reflection.Emit.OpCodes]::Newobj,[ObjectDisposedException].GetConstructor([type[]]@([string])));$il.Emit([Reflection.Emit.OpCodes]::Throw);$il.MarkLabel($notDisposed)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$envField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$sourceField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_1);$il.Emit([Reflection.Emit.OpCodes]::Ldarg_2);$il.Emit([Reflection.Emit.OpCodes]::Ldarg_3)
+    $il.Emit([Reflection.Emit.OpCodes]::Call,$read);$il.Emit([Reflection.Emit.OpCodes]::Ret);$type.DefineMethodOverride($method,[IO.Stream].GetMethod('Read',[type[]]@([byte[]],[int],[int])))
+    $dispose=$type.DefineMethod('Dispose',[Reflection.MethodAttributes]'Family,Virtual,HideBySig',[void],[type[]]@([bool]));$il=$dispose.GetILGenerator();$done=$il.DefineLabel();$saved=$il.DeclareLocal([IntPtr])
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Call,$guard)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$sourceField);$il.Emit([Reflection.Emit.OpCodes]::Stloc,$saved)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc,$saved);$il.Emit([Reflection.Emit.OpCodes]::Brfalse,$done)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0);$il.Emit([Reflection.Emit.OpCodes]::Conv_I);$il.Emit([Reflection.Emit.OpCodes]::Stfld,$sourceField)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$il.Emit([Reflection.Emit.OpCodes]::Ldfld,$envField);$il.Emit([Reflection.Emit.OpCodes]::Ldloc,$saved);$il.Emit([Reflection.Emit.OpCodes]::Call,$close)
+    $il.MarkLabel($done);$il.Emit([Reflection.Emit.OpCodes]::Ret)
+    $type.DefineMethodOverride($dispose,[IO.Stream].GetMethod('Dispose',[Reflection.BindingFlags]'NonPublic,Instance',$null,[type[]]@([bool]),$null))
+    $created=$type.CreateType()
+    $created.GetConstructor([type[]]@([IntPtr],[IntPtr]))
+}
+
+function Add-ProfileRuntimeMethods {
+    # Restore the resident runtime and animation entrypoints from 0804758.
+    # The recovery type's UI methods are added separately and reference no SMA.
+    param([Reflection.Emit.ModuleBuilder] $Module, [Reflection.Emit.TypeBuilder] $Owner)
+    $attributes=[Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $program=$Module.DefineType('Dev.MansfieldPlumbing.Pwsh.RecoveryProgram',
+        [Reflection.TypeAttributes]'Public,Abstract,Sealed,BeforeFieldInit')
+    $field=$Owner.DefineField('Runspace',[Management.Automation.Runspaces.Runspace],[Reflection.FieldAttributes]'Public,Static')
+    $animation=$program.DefineField('_animation',[Action],[Reflection.FieldAttributes]'Private,Static')
+    $runspace=[Linq.Expressions.Expression]::Field($null,$field)
+    $callback=[Linq.Expressions.Expression]::Field($null,$animation)
+    $saved=[Linq.Expressions.Expression]::Variable([Management.Automation.Runspaces.Runspace],'saved')
+    $emptyRunspace=[Linq.Expressions.Expression]::Constant($null,[Management.Automation.Runspaces.Runspace])
+    $reset=Add-PersistedMethod $Owner 'ResetRuntime' $attributes ([void]) @() ([Action]) @() (
+        New-ClrBlock @($saved) @(
+            (New-ClrAssign $saved $runspace),
+            (New-ClrAssign $runspace $emptyRunspace),
+            (New-ClrAssign $callback ([Linq.Expressions.Expression]::Constant($null,[Action]))),
+            (New-ClrAssign (New-ClrProperty $null (Get-ExactProperty ([Management.Automation.Runspaces.Runspace]) 'DefaultRunspace')) $emptyRunspace),
+            [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::NotEqual($saved,$emptyRunspace),
+                (New-ClrCall $saved (Get-ExactMethod ([Management.Automation.Runspaces.Runspace]) 'Dispose' @())))))
+    $value=[Linq.Expressions.Expression]::Parameter([Action],'callback')
+    $set=Add-PersistedMethod $program 'SetAnimationCallback' $attributes ([void]) @([Action]) ([Action[Action]]) @($value) (New-ClrAssign $callback $value)
+    $run=Add-PersistedMethod $program 'RunAnimationCallback' $attributes ([void]) @() ([Action]) @() (
+        New-ClrBlock @() @(
+            (New-ClrAssign (New-ClrProperty $null (Get-ExactProperty ([Management.Automation.Runspaces.Runspace]) 'DefaultRunspace')) $runspace),
+            [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::NotEqual($callback,[Linq.Expressions.Expression]::Constant($null,[Action])),
+                (New-ClrCall $callback (Get-ExactMethod ([Action]) 'Invoke' @())))))
+    @{ Owner=$program; Runspace=$field; Reset=$reset; SetAnimation=$set; RunAnimation=$run }
+}
+
+function Add-RecoveryScreenMethods {
+    # NativeActivity retains its NativeContentView. Dialog owns a separate
+    # PhoneWindow/ViewRoot (frameworks/base 299fe6f5 Dialog.java), so recovery
+    # widgets draw and receive framework input without replacing the surface.
+    param([hashtable] $Runtime, [hashtable] $Jni, [Reflection.ConstructorInfo] $ProviderStream,
+        [Reflection.MethodInfo] $ImportDocument, [Reflection.MethodInfo] $Restart,
+        [Reflection.MethodInfo] $LogWrite, [int] $InfoPriority, [int] $ErrorPriority)
+    $owner=$Runtime.Owner
+    $attributes=[Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $dialogField=$owner.DefineField('_dialog',[IntPtr],[Reflection.FieldAttributes]'Private,Static')
+    $activityField=$owner.DefineField('_nativeActivity',[IntPtr],[Reflection.FieldAttributes]'Private,Static')
+    $detailsField=$owner.DefineField('_details',[string],[Reflection.FieldAttributes]'Private,Static')
+    $retryField=$owner.DefineField('_retryCount',[int],[Reflection.FieldAttributes]'Private,Static')
+    $dialog=[Linq.Expressions.Expression]::Field($null,$dialogField)
+    $activity=[Linq.Expressions.Expression]::Field($null,$activityField)
+    $details=[Linq.Expressions.Expression]::Field($null,$detailsField)
+    $retries=[Linq.Expressions.Expression]::Field($null,$retryField)
+    $env=[Linq.Expressions.Expression]::Parameter([IntPtr],'env')
+    $peer=[Linq.Expressions.Expression]::Parameter([IntPtr],'peer')
+    $native=[Linq.Expressions.Expression]::Parameter([IntPtr],'nativeActivity')
+    $zero=[Linq.Expressions.Expression]::Default([IntPtr])
+    $jargs={ param([object[]] $Values)
+        [Linq.Expressions.Expression]::NewArrayInit([long],[Linq.Expressions.Expression[]]@(
+            foreach($item in $Values) { if($item -is [Linq.Expressions.Expression]) { [Linq.Expressions.Expression]::Convert($item,[long]) } else { New-ClrConstant ([long]$item) ([long]) } })) }
+    $call={ param([string] $Kind,$Target,[string] $Name,[string] $Descriptor,[object[]] $Values=@())
+        New-StaticCall $Jni[$Kind] @($env,$Target,(New-ClrConstant $Name ([string])),(New-ClrConstant $Descriptor ([string])),(& $jargs $Values)) }
+    $str={ param($Text) New-StaticCall $Jni.String @($env,$(if($Text -is [string]){New-ClrConstant $Text ([string])}else{$Text})) }
+    $log={ param([string] $Text) New-StaticCall $LogWrite @((New-ClrConstant $InfoPriority ([int])),(New-ClrConstant 'Pwsh' ([string])),(New-ClrConstant $Text ([string]))) }
+    $nativePointer={ param([int] $Slot) New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'ReadIntPtr' @([IntPtr],[int])) @(
+        $native,[Linq.Expressions.Expression]::Multiply((New-ClrProperty $null (Get-ExactProperty ([IntPtr]) 'Size')),(New-ClrConstant $Slot ([int])))) }
+    $dismiss=Add-PersistedMethod $owner 'DismissRecovery' $attributes ([void]) @([IntPtr]) ([Action[IntPtr]]) @($env) (
+        [Linq.Expressions.Expression]::IfThen([Linq.Expressions.Expression]::NotEqual($dialog,$zero),
+            (New-ClrBlock @() @(
+                [Linq.Expressions.Expression]::TryFinally((& $call 'Void' $dialog 'dismiss' '()V'),
+                    (New-ClrBlock @() @((New-StaticCall $Jni.Raw.DeleteGlobalRef @($env,$dialog)),(New-ClrAssign $dialog $zero),[Linq.Expressions.Expression]::Empty()))),
+                [Linq.Expressions.Expression]::Empty()))))
+    $title=[Linq.Expressions.Expression]::Parameter([string],'title')
+    $message=[Linq.Expressions.Expression]::Parameter([string],'message')
+    $show=$owner.DefineMethod('ShowRecovery',$attributes,[void],[type[]]@([IntPtr],[string],[string]))
+    $picker=$owner.DefineMethod('OpenDocumentPicker',$attributes,[void],[type[]]@([IntPtr],[IntPtr]))
+    $result=$owner.DefineMethod('OnActivityResult',$attributes,[void],[type[]]@([IntPtr],[IntPtr],[int],[int],[IntPtr]))
+    $click=$owner.DefineMethod('OnClick',$attributes,[void],[type[]]@([IntPtr],[IntPtr],[IntPtr]))
+    $localEnv=[Linq.Expressions.Expression]::Variable([IntPtr],'env')
+    # The expression factories below use the same env node inside each body.
+    $showEnv=$env; $env=$localEnv
+    $localPeer=[Linq.Expressions.Expression]::Variable([IntPtr],'peer')
+    $localDialog=[Linq.Expressions.Expression]::Variable([IntPtr],'dialog')
+    $layout=[Linq.Expressions.Expression]::Variable([IntPtr],'layout')
+    $widget=[Linq.Expressions.Expression]::Variable([IntPtr],'widget')
+    $scroll=[Linq.Expressions.Expression]::Variable([IntPtr],'scroll')
+    $layoutParams=[Linq.Expressions.Expression]::Variable([IntPtr],'layoutParams')
+    $floatBits={param([single] $Value) [long][BitConverter]::SingleToInt32Bits($Value)}
+    $showSteps=@(
+        (New-ClrAssign $env (& $nativePointer 2)),(New-ClrAssign $localPeer (& $nativePointer 3)),
+        (New-ClrAssign $activity $native),(New-ClrAssign $details $message),
+        (New-StaticCall $Jni.Raw.PushLocalFrame @($env,(New-ClrConstant 128 ([int])))),(New-StaticCall $Jni.Check @($env)),
+        [Linq.Expressions.Expression]::TryFinally((New-ClrBlock @() @(
+            (New-StaticCall $dismiss @($env)),
+            (New-ClrAssign $localDialog (& $call 'New' (New-ClrConstant 'android/app/Dialog' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer))),
+            (& $call 'Void' $localDialog 'setTitle' '(Ljava/lang/CharSequence;)V' @((& $str 'Pwsh recovery'))),
+            (& $call 'Void' $localDialog 'setCancelable' '(Z)V' @(0)),
+            (New-ClrAssign $layout (& $call 'New' (New-ClrConstant 'android/widget/LinearLayout' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer))),
+            (& $call 'Void' $layout 'setOrientation' '(I)V' @(1)),
+            (& $call 'Void' $layout 'setPadding' '(IIII)V' @(24,24,24,24)),
+            (& $call 'Void' $layout 'setBackgroundColor' '(I)V' @(-16040658)),
+            (New-ClrAssign $widget (& $call 'New' (New-ClrConstant 'android/widget/TextView' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer))),
+            (& $call 'Void' $widget 'setText' '(Ljava/lang/CharSequence;)V' @((& $str $title))),
+            (& $call 'Void' $widget 'setTextColor' '(I)V' @(-1)),
+            (& $call 'Void' $widget 'setTextSize' '(F)V' @((& $floatBits 48))),
+            (& $call 'Void' $layout 'addView' '(Landroid/view/View;)V' @($widget)),
+            (New-ClrAssign $scroll (& $call 'New' (New-ClrConstant 'android/widget/ScrollView' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer))),
+            (New-ClrAssign $widget (& $call 'New' (New-ClrConstant 'android/widget/TextView' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer))),
+            (& $call 'Void' $widget 'setText' '(Ljava/lang/CharSequence;)V' @((& $str $message))),
+            (& $call 'Void' $widget 'setTextColor' '(I)V' @(-1)),
+            (& $call 'Void' $widget 'setTextIsSelectable' '(Z)V' @(1)),
+            (& $call 'Void' $scroll 'addView' '(Landroid/view/View;)V' @($widget)),
+            (New-ClrAssign $layoutParams (& $call 'New' (New-ClrConstant 'android/widget/LinearLayout$LayoutParams' ([string])) '<init>' '(IIF)V' @(-1,0,(& $floatBits 1)))),
+            (& $call 'Void' $layout 'addView' '(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V' @($scroll,$layoutParams)),
+            $(foreach($button in @(@{ Id=100;Text='COPY TO CLIPBOARD' },@{ Id=101;Text='IMPORT FILE' },@{ Id=102;Text='RETRY' })) {
+                (New-ClrAssign $widget (& $call 'New' (New-ClrConstant 'android/widget/Button' ([string])) '<init>' '(Landroid/content/Context;)V' @($localPeer)))
+                (& $call 'Void' $widget 'setId' '(I)V' @($button.Id))
+                (& $call 'Void' $widget 'setText' '(Ljava/lang/CharSequence;)V' @((& $str $button.Text)))
+                (& $call 'Void' $widget 'setOnClickListener' '(Landroid/view/View$OnClickListener;)V' @($localPeer))
+                (& $call 'Void' $layout 'addView' '(Landroid/view/View;)V' @($widget))
+            }),
+            (& $call 'Void' $localDialog 'setContentView' '(Landroid/view/View;)V' @($layout)),
+            (& $call 'Void' $localDialog 'show' '()V'),
+            (New-ClrAssign $widget (& $call 'Object' $localDialog 'getWindow' '()Landroid/view/Window;')),
+            (& $call 'Void' $widget 'setLayout' '(II)V' @(-1,-1)),
+            (New-ClrAssign $dialog (New-StaticCall $Jni.Raw.NewGlobalRef @($env,$localDialog))),
+            (New-StaticCall $Jni.Check @($env)),(& $log 'RECOVERY SHOWN'),[Linq.Expressions.Expression]::Empty())),
+            (New-ClrBlock @() @((New-StaticCall $Jni.Raw.PopLocalFrame @($env,$zero)),[Linq.Expressions.Expression]::Empty()))))
+    $body=New-ClrBlock @($localEnv,$localPeer,$localDialog,$layout,$widget,$scroll,$layoutParams) $showSteps
+    $lambda=$script:ExpressionFactories.Lambda.Invoke($null,[object[]]@([Action[IntPtr,string,string]],$body,[Linq.Expressions.ParameterExpression[]]@($native,$title,$message)))
+    $null=Write-MicrosoftLambdaToMethodBuilder -Lambda $lambda -MethodBuilder $show
+    $env=$showEnv
+    # Recovery actions share their JNI local frame and catch at the UCO boundary.
+    $intent=[Linq.Expressions.Expression]::Variable([IntPtr],'intent')
+    $pickerBody=New-ClrBlock @($intent) @(
+        (New-ClrAssign $intent (& $call 'New' (New-ClrConstant 'android/content/Intent' ([string])) '<init>' '(Ljava/lang/String;)V' @((& $str 'android.intent.action.OPEN_DOCUMENT')))),
+        (& $call 'Object' $intent 'addCategory' '(Ljava/lang/String;)Landroid/content/Intent;' @((& $str 'android.intent.category.OPENABLE'))),
+        (& $call 'Object' $intent 'setType' '(Ljava/lang/String;)Landroid/content/Intent;' @((& $str '*/*'))),
+        (& $call 'Void' $peer 'startActivityForResult' '(Landroid/content/Intent;I)V' @($intent,1001)),(& $log 'RECOVERY PICKER_OPEN'),[Linq.Expressions.Expression]::Empty())
+    $lambda=$script:ExpressionFactories.Lambda.Invoke($null,[object[]]@([Action[IntPtr,IntPtr]],$pickerBody,[Linq.Expressions.ParameterExpression[]]@($env,$peer)))
+    $null=Write-MicrosoftLambdaToMethodBuilder -Lambda $lambda -MethodBuilder $picker
+    @{ Owner=$owner; Show=$show; Dismiss=$dismiss; Picker=$picker; Result=$result; Click=$click;
+       Jni=$Jni; Stream=$ProviderStream; Import=$ImportDocument; Restart=$Restart; Runtime=$Runtime;
+       Activity=$activityField; Details=$detailsField; Retries=$retryField; Log=$LogWrite;
+       InfoPriority=$InfoPriority; ErrorPriority=$ErrorPriority }
+}
+
 function Add-NativePeerMethods {
     # Owned JNI registration, using the admitted jni.h function table. No
     # Mono.Android, Java.Interop, type maps or generated registration strings.
