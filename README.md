@@ -221,6 +221,10 @@ property values the shipped one does not.
 
 Each step runs its dependencies first, so `-Step 9` is a full build.
 
+Pass `-PscPath <path-to-PSC.ps1>` to use PSC's archive writer in step 8.
+Pwsh selects the package entries and verifies the unsigned archive before
+the usual step 9 signing operation.
+
 | Step | What it does |
 | --- | --- |
 | 1 | Verify pinned specifications against their digests and upstream addresses |

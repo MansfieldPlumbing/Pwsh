@@ -61,6 +61,9 @@ param(
 
     [string] $OutputDirectory = '',
 
+    # Explicit PSC source used for unsigned archive assembly in step 8.
+    [string] $PscPath = '',
+
     # The APK signing identity (PKCS#12). Rebuilds must reuse it: Android
     # refuses to upgrade an installed app whose signer changed.
     [string] $SigningKeyPath = '',
@@ -120,6 +123,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'architecture'                          { $Architecture = & $value }
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
+        'pscpath'                               { $PscPath = & $value }
         'signingkeypath'                        { $SigningKeyPath = & $value }
         'acceptwriteplan'                       { $AcceptWritePlan = $true }
         'keepintermediates'                     { $KeepIntermediates = $true }
@@ -188,6 +192,7 @@ OPTIONS
                               8  Assemble the unsigned APK archive
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
+  -PscPath <path>           Use this PSC revision for unsigned APK assembly.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
                             pinned identity. A missing key is never created.
@@ -635,7 +640,7 @@ $script:KeepPackageCache = -not $DeletePackages -and $Packages -eq 'Folder'
 # any of them fails verification before a single byte is parsed.
 $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumbing/Pwsh/fea685e5769999ef969a988bb63686cd1fd73d81/lib/'
 $script:LibRootManifestPath = 'manifest.json'
-$script:LibRootManifestSha256 = '49EA6FBFF35E4CD447A8C870E837E7B3EEA2AB17672F11961874BB891C1A619D'
+$script:LibRootManifestSha256 = 'FE9070A9DF882337CCABBF4939B2B4222BAF8103C7B2C8AA2EB6AB915BAD9261'
 $script:LibSourceManifest = $null
 
 function Get-LibFileBytes {
@@ -7316,6 +7321,31 @@ function Get-StartupScriptAssets {
     $script:StartupScriptAssets
 }
 
+function New-PscApkArchive {
+    [OutputType([byte[]])]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][System.Collections.Generic.List[object]] $Entries
+    )
+
+    $source = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    $api = & $source -Mode Api -ErrorAction Stop
+    $document = $api.OpenDocument($source)
+    $matches = $document.Query('Declaration', 'PscZipArchive', '', 2)
+    if ($matches.Count -ne 1) { throw 'The supplied PSC source needs one PscZipArchive declaration.' }
+    $scope = $matches[0].Target.Parent.Parent
+    $assembly = $api.LowerDeclarations($scope, [string[]]@('PscZipEntry', 'PscZipRecord', 'PscZipArchive'))
+    $entryType = $assembly.GetType('PscZipEntry', $true)
+    $archiveType = $assembly.GetType('PscZipArchive', $true)
+    $payloads = [Array]::CreateInstance($entryType, $Entries.Count)
+    for ($i = 0; $i -lt $Entries.Count; $i++) {
+        $entry = $Entries[$i]
+        $alignment = [Math]::Max(1, [int]$entry.Alignment)
+        $payloads.SetValue($entryType::Create($entry.Name, $entry.Bytes, $entry.Stored, $alignment), $i)
+    }
+    return ,($archiveType::Build($payloads))
+}
+
 function Invoke-AssembleStep {
     Invoke-DexStep
 
@@ -7360,7 +7390,11 @@ function Invoke-AssembleStep {
         $assetNote = " ConsoleHost startup: $($assets.Files.Count) script assets, set SHA-256 $($assets.Sha256)."
     }
 
-    $apkBytes = New-ApkArchive -Entries $entries
+    [byte[]]$apkBytes = if ($PscPath) {
+        New-PscApkArchive -Path $PscPath -Entries $entries
+    } else {
+        New-ApkArchive -Entries $entries
+    }
     $report = Test-ApkArchive -Apk $apkBytes -Entries $entries
     Assert-NativeAdmissionApk -EntryNames $report.Names
 

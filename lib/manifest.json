@@ -4,21 +4,21 @@
   "packages": [
     {
       "id": "Microsoft.NETCore.App.Runtime.android-arm64",
-      "version": "11.0.0-rc.1.26425.128",
+      "version": "11.0.0",
       "rid": "android-arm64",
-      "sha512": "6800BE43058D535A83BAFC3606D495F49FE7A1D68359B577D914BAF9AB5AB6840C833A78F605EBBEC2A60E1B4B918907BC9185C9BBFC00524EB188A7A4A2EF47"
+      "sha512": "70B0B522F58058DCCA228A3AE84D541210BF16AE66BC6FB051A6E32D7BFEAFDD5887F483D462B22FD88E0C9EEDF6FAA6E6862A07901088D5CC4D4082D8E2E0BB"
     },
     {
       "id": "Microsoft.NETCore.App.Runtime.android-x64",
-      "version": "11.0.0-rc.1.26425.128",
+      "version": "11.0.0",
       "rid": "android-x64",
-      "sha512": "718E601CC2918B290709A70FBB2465503DD37EB7502CBEB37BC8F201BA34BE55077C4C6AFE8676976849402611BFA4EE8F47517520AD53FAEA1972D59388B369"
+      "sha512": "B0CB3F431510E51FE162C48E6598D6BC59CE28E01AC5D939804A6128E42FEE4E4F44B0AEB3C49CF81D923AF5411397630F1495156E61838F5DFEA6EED5A0F914"
     },
     {
       "id": "Microsoft.NETCore.App.Runtime.android-arm",
-      "version": "11.0.0-rc.1.26425.128",
+      "version": "11.0.0",
       "rid": "android-arm",
-      "sha512": "D082333BBEC2332212815E4FF7DF741CF6E1F0DDD30BA98EDE51C8B3FA6854F70356F0116BF352D3C193792C93B825D50D70A495FFBB7B47FA7B479DF9F35A44"
+      "sha512": "9D315A039DF32E57A1DE67F0B8739E9D81C7B631DBDC34D5ED1298BE7FF235CCDE8650E935559E97A204D6E2A6B9526AC5EC364F335131DB26CB1BE2EA86786C"
     },
     {
       "id": "Microsoft.Android.Runtime.37.android",
@@ -28,33 +28,33 @@
     },
     {
       "id": "System.Management.Automation",
-      "version": "7.7.0-preview.5",
+      "version": "7.7.0",
       "rid": null,
-      "sha512": "1632FC2767839BE940C83A408D90A48D98F5E43EC053DC18550EA5F04C3AF1B2919E11AD7F0352E50CAD3F85AB5F9E6D55C045BDA877C7D3BE6C9D0369F02945"
+      "sha512": "D8A78C6C379049F902EFB73D848DC698CD11871F5B61A9950A1D9C4325963E1CF6555088B6303229836533C71B4EB2BEC87887D3B908E72D9DA4030E8673DA7F"
     },
     {
       "id": "Microsoft.PowerShell.SDK",
-      "version": "7.7.0-preview.5",
+      "version": "7.7.0",
       "rid": null,
-      "sha512": "BCC459ABD324DE0E1ACE6925FAFBE13D2ED816867761E6C405678FB06E60C470EB1DD3242B697AB2271BF122FBB1CF79E2E2959E8B43E4338E0C5370342ADB2A"
+      "sha512": "3CD2288D9B29AF289B352B361076390E78D042ABE73F575EDB19B7CC373D9E9F30F4FE6C1FFEE13B6D22D585F8F5EE68D445B54F0928CACC83885912A7F1ED74"
     },
     {
       "id": "Microsoft.PowerShell.Commands.Management",
-      "version": "7.7.0-preview.5",
+      "version": "7.7.0",
       "rid": null,
-      "sha512": "C1AEAA063FBD09494095D0DB170D49D6232A9F15ECE658EC51D04C66E17C88CEAAE306A39597263F3C585C31A74097822BB87455FA3650687E80D32665454B80"
+      "sha512": "60AED730FB6D6F43E61DB308AECE6A7339CB7521BA2C6A196358C926A98450B8C6E1E11A181FAB80722A94842F6D1FF2183CA26D58D0A568C7F3EC017CA95CAF"
     },
     {
       "id": "Microsoft.PowerShell.Commands.Utility",
-      "version": "7.7.0-preview.5",
+      "version": "7.7.0",
       "rid": null,
-      "sha512": "1BA02A3BAD7A1FB584FF449317A0A077CF6FE0DF5D0EE7C50D7AF80C332D37B738BD700BD323EBC4BE73DDC879B1FF8F1196BFC4D8FCBEFAEE313D8AC458A006"
+      "sha512": "F7B3F48066B7971EF5BEF38700C5D1121EFD1FD7713A701DD59D8FCED0A436BFC2995BC715956DF9CE5A2459B2CF26D0EE97E031BE04BA9A180603AE3393E3F0"
     },
     {
       "id": "Microsoft.PowerShell.Security",
-      "version": "7.7.0-preview.5",
+      "version": "7.7.0",
       "rid": null,
-      "sha512": "E6FC7B2DC41617E3A52D81FD387981249FD99D4741B74FC5C5CC84A086E01691B247CE2E9AA7194F6F98D6C514FF24712B37B9EC83A258C5DA7A7131685C0D32"
+      "sha512": "3D2B8240607912F49CE52CD15B4E6985F96A4BED018937E68941912031817771628BAD0F25D2871BE699A104E22483962CAAF9DB9A490C0D1EA277355F72B00B"
     },
     {
       "id": "Microsoft.ApplicationInsights",
@@ -94,17 +94,17 @@
     },
     {
       "id": "System.Security.Cryptography.Pkcs",
-      "version": "11.0.0-rc.1.26425.128",
+      "version": "11.0.0",
       "rid": null,
-      "sha512": "4E5902AAAA3F430F279BD44FAA8EF2E545D5F6B373C30A47AF00E63F94C1184866BC31258D8AE5E278F5D5371E8CEF7AA182864BB99A79C601A459BD6A49E2E6"
+      "sha512": "BB5624000D480D16AC42AA33286C914BA6AE2703A842DAF6167BA65A4E8D4A65AE677687F66B245AB91D794BE749308C1FC66815E8282E35449830359238C415"
     },
   ],
   "sources": [
     {
       "path": "Telemetry.cs",
       "sha256": "8424830DC81963D166E2A8A6AF783E1FEAC23C54C1CE0E11EFE41080129347D2",
-      "url": "https://raw.githubusercontent.com/PowerShell/PowerShell/149ab5cd6cad34869177f86ef9a3da8414f85dc6/src/System.Management.Automation/utils/Telemetry.cs",
-      "role": "Telemetry startup guard at the informational-version commit of the shipped SMA 7.7.0-preview.5. The host sets POWERSHELL_TELEMETRY_OPTOUT before SMA can initialize this type."
+      "url": "https://raw.githubusercontent.com/PowerShell/PowerShell/5c95ed61735c05eb99543aabf196529b5f267602/src/System.Management.Automation/utils/Telemetry.cs",
+      "role": "Telemetry startup guard at the informational-version commit of the shipped SMA 7.7.0. The host sets POWERSHELL_TELEMETRY_OPTOUT before SMA can initialize this type."
     },
     {
       "path": "jni.h",
@@ -226,14 +226,14 @@
     {
       "path": "coreclrhost.h",
       "sha256": "304545B7EA44B4AEB4318697C66EF4DF5294C98E8C4135822E22CC1C1FAF44F1",
-      "url": "https://raw.githubusercontent.com/dotnet/runtime/ab19415702aa8139d5369e47c73edb47343c34ad/src/coreclr/hosts/inc/coreclrhost.h",
-      "role": "CoreCLR hosting API at v11.0.0-rc.1.26425.128: coreclr_initialize and coreclr_create_delegate, which the emitted native host calls."
+      "url": "https://raw.githubusercontent.com/dotnet/runtime/deae2e32bf0e018e09d64597b7c59b62b73bb3ce/src/coreclr/hosts/inc/coreclrhost.h",
+      "role": "CoreCLR hosting API at v11.0.0: coreclr_initialize and coreclr_create_delegate, which the emitted native host calls."
     },
     {
       "path": "host_runtime_contract.h",
       "sha256": "CB3EEBA1E755B15B187ACCE315EE322FDBCC500786D8B4B7150D91F9B4481380",
-      "url": "https://raw.githubusercontent.com/dotnet/runtime/ab19415702aa8139d5369e47c73edb47343c34ad/src/native/corehost/host_runtime_contract.h",
-      "role": "CoreCLR host contract at v11.0.0-rc.1.26425.128. external_assembly_probe lets a host serve assemblies from memory it owns, such as the mapped store."
+      "url": "https://raw.githubusercontent.com/dotnet/runtime/deae2e32bf0e018e09d64597b7c59b62b73bb3ce/src/native/corehost/host_runtime_contract.h",
+      "role": "CoreCLR host contract at v11.0.0. external_assembly_probe lets a host serve assemblies from memory it owns, such as the mapped store."
     },
     {
       "path": "DynamicTags.def",
