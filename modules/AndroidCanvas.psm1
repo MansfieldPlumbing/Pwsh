@@ -684,7 +684,7 @@ $script:HapticIds = @{}
 $script:Audio = $null
 $script:KeyIds = $null
 $script:Monospace = [IntPtr]::Zero
-$script:Timer = $null
+$script:ActivityDestroyCallback = $null
 $script:Draw = $null
 $script:Window = [IntPtr]::Zero
 $script:HardwareCanvas = $false
@@ -723,6 +723,24 @@ function Register-WindowDrawHandler {
     $Interop::WriteIntPtr($table, 9 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($redraw))    # onNativeWindowRedrawNeeded
     $Interop::WriteIntPtr($table, 8 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($redraw))    # onNativeWindowResized
     $Interop::WriteIntPtr($table, 10 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($destroyed)) # onNativeWindowDestroyed
+}
+
+function Register-ActivityDestroyHandler {
+    param([Parameter(Mandatory)][scriptblock] $OnDestroy)
+    $table = $Interop::ReadIntPtr($script:Activity, 0)
+    $slot = 5 * [IntPtr]::Size
+    if ($Interop::ReadIntPtr($table, $slot) -ne [IntPtr]::Zero) {
+        throw 'An activity destroy callback is already installed.'
+    }
+    $script:OnActivityDestroy = $OnDestroy
+    $handler = {
+        param([IntPtr] $Activity)
+        try { & $script:OnActivityDestroy }
+        catch { try { Write-AndroidLog ('AndroidCanvas activity cleanup: ' + $_.Exception.Message) 6 } catch { } }
+    }
+    $type = Get-NativeDelegateType ([void]) @([IntPtr])
+    $script:ActivityDestroyCallback = [Management.Automation.LanguagePrimitives]::ConvertTo($handler, $type)
+    $Interop::WriteIntPtr($table, $slot, $Interop::GetFunctionPointerForDelegate($script:ActivityDestroyCallback))
 }
 
 # --- 6. System-bar insets ------------------------------------------------------------
@@ -1052,5 +1070,5 @@ Export-ModuleMember -Function New-NativeFunction, Get-NativeExport, Write-Androi
     Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Get-AndroidTypeface, Get-AndroidSystemTypeface,
     Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
-    Invoke-CanvasFrame, Register-WindowDrawHandler, Test-CanvasHardware, Save-CanvasState,
+    Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Test-CanvasHardware, Save-CanvasState,
     Restore-CanvasState, Set-CanvasClip, Move-CanvasOrigin

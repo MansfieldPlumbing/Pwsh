@@ -120,7 +120,10 @@ Register-LooperTimer -Name Command -OnElapsed {
         }
     }
     else { Start-LooperTimer -Name Command -Milliseconds 40 }
-    Request-WindowDraw
+    if (-not $global:ConsoleSession.Closing) { Request-WindowDraw }
+}
+Register-ActivityDestroyHandler {
+    Close-ConsoleSession $global:ConsoleSession
 }
 
 function global:Invoke-ConsoleCommand {
@@ -180,11 +183,7 @@ Register-InputHandler -Handle {
         switch ($Event.KeyCode) {
             { $_ -in 66, 160 } { Invoke-ConsoleCommand }                   # ENTER, NUMPAD_ENTER
             61 {
-                if (-not $global:ConsoleSession.Invocation) {
-                    $completion = [powershell]::Create($global:ConsoleSession.Runspace)
-                    try { [void](Invoke-ConsoleCompletion $m -Pipeline $completion -Reverse:(($Event.MetaState -band 1) -ne 0)) }
-                    finally { $completion.Dispose() }
-                }
+                [void](Invoke-ConsoleSessionCompletion $global:ConsoleSession $m -Reverse:(($Event.MetaState -band 1) -ne 0))
             }
             67 { $m.EditorBackspace() }                                      # DEL
             112 { $m.EditorDelete() }                                        # FORWARD_DEL

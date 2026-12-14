@@ -44,6 +44,16 @@ successive submissions. Enter submits the editor contents. PowerShell formats
 pipeline output at the current console width while Android continues to
 process input. During a command, the editor can hold the next submission.
 Tap **Cancel** or press Ctrl+C or Escape to stop the current command.
+The looper drains progress records into the model and clears unfinished
+activities when a command ends. Activity destruction requests cancellation
+and disposes the worker when its outstanding invocation settles.
+
+The December 14 independent check used combined tree
+`dec0fa4833e10eae92625adef96748a65f4d991c`. Astra signed the 15,527,063-byte
+APK with the pinned identity, verified all 24 entries and matched the eight
+startup assets to source. All six session checks passed. The 63 reference
+vectors and four frame-ring checks passed 65 of 67. The `tab` and
+`sgr-malformed` vectors failed identically on the preceding baseline.
 
 Shipped scripts reach the device as described in
 [work-optional-scripts.md](work-optional-scripts.md): copied from the signed

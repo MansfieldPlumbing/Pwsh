@@ -22,11 +22,36 @@ function New-ConsoleSession {
         if (-not $formatter) { throw 'The PowerShell session did not register Out-String.' }
     }
     catch { $runspace.Dispose(); throw }
-    @{ Runspace = $runspace; Formatter = $formatter; Invocation = $null; Result = $null; Output = $null; Stop = $null }
+    @{
+        Runspace = $runspace; Formatter = $formatter; Invocation = $null; Result = $null; Output = $null; Stop = $null
+        Closing = $false; Progress = [Collections.Generic.HashSet[int]]::new()
+    }
+}
+
+function Close-ConsoleSession {
+    param($Session)
+    $Session.Closing = $true
+    if ($Session.Invocation) {
+        Stop-ConsoleSubmission $Session
+        return
+    }
+    if ($Session.Runspace) {
+        $Session.Runspace.Dispose()
+        $Session.Runspace = $Session.Formatter = $null
+    }
+}
+
+function Invoke-ConsoleSessionCompletion {
+    param($Session, $Model, [switch] $Reverse)
+    if ($Session.Closing -or $Session.Invocation) { return 0 }
+    $pipeline = [powershell]::Create($Session.Runspace)
+    try { Invoke-ConsoleCompletion $Model -Pipeline $pipeline -Reverse:$Reverse }
+    finally { $pipeline.Dispose() }
 }
 
 function Start-ConsoleSubmission {
     param($Session, [string] $Text, [string] $ProfilePath, [int] $Width)
+    if ($Session.Closing) { throw 'The console session is closed.' }
     if ($Session.Invocation) { throw 'A console command is already running.' }
     $pipeline = [powershell]::Create($Session.Runspace)
     try {
@@ -74,6 +99,12 @@ function Receive-ConsoleSubmission {
     foreach ($record in $pipeline.Streams.Information.ReadAll()) {
         $Model.Write('Output', "$($record.MessageData)`n")
     }
+    foreach ($record in $pipeline.Streams.Progress.ReadAll()) {
+        $completed = $record.RecordType -eq 'Completed'
+        $Model.WriteProgress($record.ActivityId, $record.Activity, $record.StatusDescription, $record.PercentComplete, $completed)
+        if ($completed) { [void]$Session.Progress.Remove($record.ActivityId) }
+        else { [void]$Session.Progress.Add($record.ActivityId) }
+    }
     if (-not $finished) { return $false }
     try {
         if ($Session.Stop) { $pipeline.EndStop($Session.Stop) }
@@ -94,8 +125,12 @@ function Receive-ConsoleSubmission {
         $pipeline.Dispose()
         $Session.Output.Dispose()
         $Session.Invocation = $Session.Result = $Session.Output = $Session.Stop = $null
+        foreach ($id in $Session.Progress) { $Model.WriteProgress($id, '', '', 0, $true) }
+        $Session.Progress.Clear()
+        if ($Session.Closing) { Close-ConsoleSession $Session }
     }
     $true
 }
 
-Export-ModuleMember -Function New-ConsoleSession, Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission
+Export-ModuleMember -Function New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+    Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

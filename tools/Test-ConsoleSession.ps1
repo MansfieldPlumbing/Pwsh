@@ -81,9 +81,40 @@ try {
     Wait-ForSubmission
     Assert-ConsoleOutput '(?m)^45$'
     Write-Output 'PASS output and editing while running, cancellation and next submission'
+
+    Submit-ConsoleText 'function Get-UniqueWorkerCompletion { 46 }'
+    $model.EditorInsert('Get-UniqueWorkerComp')
+    if (-not (Invoke-ConsoleSessionCompletion $session $model) -or
+        $model.GetEditorText() -cne 'Get-UniqueWorkerCompletion') { throw 'Tab completion did not see the worker function.' }
+    [void]$model.Submit()
+    if (Get-Command Get-UniqueWorkerCompletion -ErrorAction SilentlyContinue) { throw 'Worker function leaked into the UI runspace.' }
+    Write-Output 'PASS completion uses only the worker session state'
+
+    Start-ConsoleSubmission $session -Text 'Write-Progress -Id 8 Packaging Reading -PercentComplete 42; Start-Sleep 30' -Width 80
+    $deadline.Restart()
+    do {
+        if ($deadline.Elapsed.TotalSeconds -ge 5) { throw 'Progress did not reach the model.' }
+        if (Receive-ConsoleSubmission $session $model) { throw 'Progress command finished early.' }
+        Start-Sleep -Milliseconds 15
+    } until ($session.Progress.Contains(8))
+    Assert-ConsoleOutput 'Packaging: Reading \[42%\]'
+    Stop-ConsoleSubmission $session
+    Wait-ForSubmission
+    if ($session.Progress.Count) { throw 'Progress remained active after cancellation.' }
+    Submit-ConsoleText 'Write-Progress -Id 9 Cleanup Running; Write-Progress -Id 9 Cleanup -Completed'
+    if ($session.Progress.Count) { throw 'Completed progress remained active.' }
+    Write-Output 'PASS live progress, completion and cancellation cleanup'
+
+    $worker = $session.Runspace
+    Start-ConsoleSubmission $session -Text 'Start-Sleep 30' -Width 80
+    Close-ConsoleSession $session
+    Close-ConsoleSession $session
+    Wait-ForSubmission
+    if ($session.Runspace -or $worker.RunspaceStateInfo.State -ne 'Closed') { throw 'The worker runspace was not closed.' }
+    Write-Output 'PASS closing a busy session cancels and disposes its worker'
 }
 finally {
-    if ($session.Invocation) { $session.Invocation.Dispose() }
-    $session.Runspace.Dispose()
+    Close-ConsoleSession $session
+    if ($session.Invocation) { Wait-ForSubmission }
     [IO.File]::Delete($profile)
 }
