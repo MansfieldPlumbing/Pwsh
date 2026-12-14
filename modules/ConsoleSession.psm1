@@ -1,6 +1,7 @@
 # The UI owns the model. The worker owns PowerShell execution and writes to
 # PowerShell's synchronized output buffers. Only the UI drains them.
 function New-ConsoleSession {
+    param([string] $NativeModulePath, [hashtable] $NativeBindings)
     $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
     $runspace = [runspacefactory]::CreateRunspace($state)
     $runspace.ThreadOptions = 'ReuseThread'
@@ -16,6 +17,12 @@ function New-ConsoleSession {
         try {
             [void]$import.AddCommand('Import-Module').AddParameter('Assembly', $assemblies).AddParameter('ErrorAction', 'Stop')
             [void]$import.Invoke()
+            if ($NativeModulePath) {
+                $import.Commands.Clear()
+                [void]$import.AddCommand('Import-Module').AddParameter('Name', $NativeModulePath).
+                    AddParameter('ArgumentList', [object[]]@($NativeBindings)).AddParameter('ErrorAction', 'Stop')
+                [void]$import.Invoke()
+            }
         }
         finally { $import.Dispose() }
         $formatter = $runspace.SessionStateProxy.InvokeCommand.GetCommand('Out-String', 'Cmdlet')

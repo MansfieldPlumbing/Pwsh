@@ -64,6 +64,9 @@ param(
     # Explicit PSC source used for unsigned archive assembly in step 8.
     [string] $PscPath = '',
 
+    [string] $NativeExecutable = '',
+    [string] $NativeExecutableSha256 = '',
+
     # The APK signing identity (PKCS#12). Rebuilds must reuse it: Android
     # refuses to upgrade an installed app whose signer changed.
     [string] $SigningKeyPath = '',
@@ -124,6 +127,8 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
         'pscpath'                               { $PscPath = & $value }
+        'nativeexecutable'                      { $NativeExecutable = & $value }
+        'nativeexecutablesha256'                { $NativeExecutableSha256 = & $value }
         'signingkeypath'                        { $SigningKeyPath = & $value }
         'acceptwriteplan'                       { $AcceptWritePlan = $true }
         'keepintermediates'                     { $KeepIntermediates = $true }
@@ -139,6 +144,15 @@ if ($Startup -cnotin 'Profile', 'ConsoleHost') {
     Write-Host "[FAIL] -Startup must be Profile or ConsoleHost, not '$Startup'." -ForegroundColor Red
     exit 2
 }
+if ($NativeExecutable -or $NativeExecutableSha256) {
+    if ($Architecture -cne 'arm64' -or $Startup -cne 'ConsoleHost') {
+        throw '-NativeExecutable requires ARM64 ConsoleHost.'
+    }
+    if (-not $NativeExecutable -or $NativeExecutableSha256 -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'Supply -NativeExecutable and its pinned -NativeExecutableSha256 together.'
+    }
+}
+$script:MinimumSdkVersion = if ($NativeExecutable) { 28 } else { 26 } # bionic posix_spawn is available from API 28
 
 # One literal record per target. The facade name is never used as a path; it
 # resolves here into the separate naming domains the platform uses.
@@ -193,6 +207,8 @@ OPTIONS
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
   -PscPath <path>           Use this PSC revision for unsigned APK assembly.
+  -NativeExecutable <path> Package one static ARM64 ELF for ConsoleHost.
+  -NativeExecutableSha256  Required SHA-256 of that executable.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
                             pinned identity. A missing key is never created.
@@ -7297,6 +7313,7 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
+    if ($NativeExecutable) { $files.Add((Join-Path $root 'modules/ConsoleNative.psm1')) }
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
     # selects them. Adb is PC tooling: its WinUSB transport is Windows-only.
     $shippedBundles = @('Parsers')
@@ -7349,6 +7366,50 @@ function New-PscApkArchive {
     return ,($archiveType::Build($payloads))
 }
 
+function Read-NativeExecutableInput {
+    $name = [IO.Path]::GetFileNameWithoutExtension($NativeExecutable)
+    if ($name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
+    $path = (Resolve-Path -LiteralPath $NativeExecutable -ErrorAction Stop).ProviderPath
+    $image = [IO.File]::ReadAllBytes($path)
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($image))
+    if ($digest -ine $NativeExecutableSha256) { throw "Native executable SHA-256 mismatch. Expected $NativeExecutableSha256, read $digest." }
+
+    # Admit little-endian ARM64 ET_EXEC with no ELF interpreter or dynamic table.
+    # Check table bounds before handing the static image to the existing ELF reader.
+    if ($image.Length -lt 64 -or [BitConverter]::ToUInt32($image, 0) -ne 0x464c457f -or
+        $image[4] -ne 2 -or $image[5] -ne 1 -or $image[6] -ne 1 -or
+        [BitConverter]::ToUInt16($image, 16) -ne 2 -or [BitConverter]::ToUInt16($image, 18) -ne 183 -or
+        [BitConverter]::ToUInt32($image, 20) -ne 1 -or [BitConverter]::ToUInt16($image, 52) -ne 64 -or
+        [BitConverter]::ToUInt16($image, 54) -ne 56) { throw 'Expected a static ARM64 ELF64 executable.' }
+    $offset = [BitConverter]::ToUInt64($image, 32)
+    $count = [BitConverter]::ToUInt16($image, 56)
+    if ($count -eq 0 -or $offset -lt 64 -or $offset -gt ($image.Length - 56L * $count)) {
+        throw 'The ELF program header table is outside the executable.'
+    }
+    for ($i = 0; $i -lt $count; $i++) {
+        $type = [BitConverter]::ToUInt32($image, [int]($offset + 56L * $i))
+        if ($type -in 2, 3) { throw 'The executable requires an ELF dynamic table or interpreter.' }
+    }
+    $elfImage = Read-ElfImage -Image $image
+    $entry = [BitConverter]::ToUInt64($image, 24)
+    $hasEntry = $false
+    foreach ($segment in $elfImage.Segments) {
+        if ($segment.Type -eq 0x6474e551 -and ($segment.Flags -band 1)) { throw 'The executable requests an executable stack.' }
+        if ($segment.Type -ne 1) { continue }
+        if ($segment.Align -lt 16384 -or ($segment.Align -band ($segment.Align - 1)) -or
+            ($segment.Offset % 16384) -ne ($segment.Address % 16384) -or
+            $segment.Offset -gt $image.Length -or $segment.FileSize -gt ($image.Length - $segment.Offset) -or
+            $segment.FileSize -gt $segment.MemorySize -or ($segment.Flags -band 3) -eq 3) {
+            throw 'The executable has an invalid load segment for 16 KB ARM64 pages.'
+        }
+        if (($segment.Flags -band 1) -and $entry -ge $segment.Address -and ($entry - $segment.Address) -lt $segment.FileSize) {
+            $hasEntry = $true
+        }
+    }
+    if (-not $hasEntry) { throw 'The ELF entry point is outside the executable file-backed load segments.' }
+    [pscustomobject]@{ Name = "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
+}
+
 function Invoke-AssembleStep {
     Invoke-DexStep
 
@@ -7384,6 +7445,11 @@ function Invoke-AssembleStep {
     # The .NET runtime's native components, from the verified runtime pack.
     foreach ($name in 'libcoreclr.so', 'libclrjit.so', 'libSystem.Native.so', 'libSystem.Globalization.Native.so', 'libSystem.IO.Compression.Native.so', 'libSystem.Security.Cryptography.Native.Android.so') {
         & $add "lib/$abi/$name" (Get-NativePayload -PackageId $runtimePack -EntryPath "runtimes/$($script:Target.Rid)/native/$name") $false 0
+    }
+    if ($NativeExecutable) {
+        $tool = Read-NativeExecutableInput
+        & $add "lib/$abi/$($tool.Name)" $tool.Bytes
+        Write-Host "[PASS] Installed executable payload: $($tool.Name) | SHA-256 $($tool.Sha256)"
     }
 
     $assetNote = ''
@@ -8625,7 +8691,7 @@ function Invoke-ManifestValidation {
     # checks, without the rest of the build. Returns the exit code.
     try {
         [void](Test-AndroidAttributeIds)
-        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel
+        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel -MinSdkVersion $script:MinimumSdkVersion
         $nativeReport = Test-BinaryAxml -Document $native
         $count = Assert-ManifestAttributeIds -Report $nativeReport
         $controls = Test-ManifestNegativeControls -Document $native
@@ -8664,7 +8730,8 @@ function Invoke-ManifestStep {
     $manifestBytes = New-BinaryAxmlManifest `
         -PackageName $script:PackageName `
         -ActivityClassName $script:ActivityClassName `
-        -ActivityLabel $script:ApplicationLabel
+        -ActivityLabel $script:ApplicationLabel `
+        -MinSdkVersion $script:MinimumSdkVersion
     $report = Test-BinaryAxml -Document $manifestBytes
     $checkedIds = Assert-ManifestAttributeIds -Report $report
 
@@ -9136,7 +9203,8 @@ function Start-PipelineWorker {
     $script:WorkerPowerShell.Runspace = $script:WorkerRunspace
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
-              $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly)
+              $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
+              $NativeExecutable, $NativeExecutableSha256, $Startup)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -9148,6 +9216,9 @@ function Start-PipelineWorker {
                 CacheDirectory  = $CacheDirectory
                 OutputDirectory = $OutputDirectory
                 SigningKeyPath  = $SigningKeyPath
+                NativeExecutable = $NativeExecutable
+                NativeExecutableSha256 = $NativeExecutableSha256
+                Startup         = $Startup
                 # The write plan was approved before the interface opened.
                 AcceptWritePlan = $true
             }
@@ -9187,6 +9258,9 @@ function Start-PipelineWorker {
         CacheDirectory  = $CacheDirectory
         OutputDirectory = $OutputDirectory
         SigningKeyPath  = $SigningKeyPath
+        NativeExecutable = $NativeExecutable
+        NativeExecutableSha256 = $NativeExecutableSha256
+        Startup         = $Startup
         # The cache question is asked once, on exit from the interface.
         DeletePackages  = $false
         # A fresh runspace does not inherit $WhatIfPreference. Forward it, or a

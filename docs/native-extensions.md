@@ -57,7 +57,51 @@ executables is one more input:
 - On the device, libraries load through `NativeLibrary.Load` and delegates,
   the same way the console reaches `libandroid` today.
 
-### Which Linux binaries run
+### ARM64 console process check
+
+Build the repository's [stdio fixture](../tools/fixtures/pwsh-stdio.c) on
+the PC with a musl cross toolchain. The explicit page size applies to the
+executable's ELF load segments.
+
+```powershell
+zig cc -target aarch64-linux-musl -static -fno-pie -no-pie '-Wl,-z,max-page-size=16384' -o pwsh-stdio.elf tools/fixtures/pwsh-stdio.c
+$digest = (Get-FileHash ./pwsh-stdio.elf -Algorithm SHA256).Hash
+./setup.ps1 -Headless -Startup ConsoleHost -Step 9 -AcceptWritePlan -NativeExecutable ./pwsh-stdio.elf -NativeExecutableSha256 $digest
+```
+
+The option admits one pinned static ARM64 ELF executable and selects Android
+API 28 as the minimum for bionic's spawn interface. The signer covers
+the executable in `lib/arm64-v8a/libpwsh-tool-pwsh-stdio.so`. The console
+resolves that name in Android's installer-owned `nativeLibraryDir` and
+passes the arguments directly to bionic `posix_spawn`. Stdio is redirected
+through Unix stream sockets. The worker sends the provided UTF-8 input
+followed by EOF and drains stdout and stderr independently.
+
+Run the following from the console on the signed build.
+
+```powershell
+Invoke-PwshNative pwsh-stdio -ArgumentList 'two words' -InputText "from stdin`n"
+$LASTEXITCODE
+Invoke-PwshNative pwsh-stdio -ArgumentList '--wait'
+```
+
+The first run should show both streams and exit with status 7. The last
+run should print `ready to cancel`. Cancel it through the console and
+verify the next submission runs and `$LASTEXITCODE` is 137. Record Android
+launch, I/O and cancellation against the signed APK used for the test.
+
+### Codex noninteractive qualification
+
+The upstream ARM64 Linux musl release is a candidate for a later admission
+check. `codex exec` accepts input on stdin and sends progress to stderr.
+With `--json`, it emits JSON Lines on stdout. These interfaces make an
+initial Codex check possible over redirected I/O. Keep Codex's sandbox and
+approval configuration in effect, and qualify its helper binaries,
+working directory, DNS, TLS and authentication on Android before claiming
+it runs. [Noninteractive mode](https://developers.openai.com/codex/noninteractive)
+and [Codex release targets](https://github.com/openai/codex/releases).
+
+### Platform compatibility
 
 | Binary | Runs | Why |
 | --- | --- | --- |

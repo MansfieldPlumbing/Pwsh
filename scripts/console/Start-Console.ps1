@@ -21,7 +21,16 @@ if ([IO.File]::Exists($fontPath)) { $global:IconFont = Get-AndroidTypeface $font
 $global:IconGear = [char]::ConvertFromUtf32(0xF6AA)   # ic_fluent_settings_24_regular
 # The model exists before the first draw, so startup and the profile can write to it.
 $global:ConsoleModel = New-ConsoleModel 80 24
-$global:ConsoleSession = New-ConsoleSession
+$nativeModule = [IO.Path]::Combine($PSScriptRoot, 'ConsoleNative.psm1')
+$sessionOptions = @{}
+if ([IO.File]::Exists($nativeModule)) {
+    try {
+        $sessionOptions.NativeBindings = Get-AndroidProcessBindings
+        $sessionOptions.NativeModulePath = $nativeModule
+    }
+    catch { $global:ConsoleModel.Write('Error', "Native processes unavailable: $($_.Exception.Message)`n") }
+}
+$global:ConsoleSession = New-ConsoleSession @sessionOptions
 $global:ConsoleModel.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)

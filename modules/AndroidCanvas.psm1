@@ -817,6 +817,51 @@ function Initialize-ClipboardIds {
 
 function Get-ActivityObject { $Interop::ReadIntPtr($script:Activity, 3 * [IntPtr]::Size) }   # ANativeActivity.clazz
 
+function Get-AndroidProcessBindings {
+    # Resolve the installer directory via JNI on the activity thread. The
+    # returned bionic delegates can run on the console worker without JNI.
+    $context = Get-JavaClass 'android/content/Context'
+    $infoClass = $info = $directory = [IntPtr]::Zero
+    try {
+        $findInfo = Get-JavaMethod $context 'getApplicationInfo' '()Landroid/content/pm/ApplicationInfo;'
+        $info = Invoke-JavaCall $script:Jni.CallObjectMethodA (Get-ActivityObject) $findInfo
+        $infoClass = Get-JavaClass 'android/content/pm/ApplicationInfo'
+        $field = Get-JavaField $infoClass 'nativeLibraryDir' 'Ljava/lang/String;'
+        $getObjectField = Get-JniFunction GetObjectField $I @($I, $I)
+        $directory = $getObjectField.Invoke($script:JniEnv, $info, $field)
+        Assert-NoJavaException 'ApplicationInfo.nativeLibraryDir'
+        $path = ConvertFrom-JavaString $directory
+        if (-not [IO.Path]::IsPathFullyQualified($path)) { throw 'Android returned no installed native library directory.' }
+    }
+    finally {
+        Remove-JavaLocalRef $directory; Remove-JavaLocalRef $info
+        if ($infoClass -ne [IntPtr]::Zero) { $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv, $infoClass) }
+        $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv, $context)
+    }
+    $lib = 'libc.so'
+    $result = @{
+        Directory = $path
+        SocketPair = Get-NativeExport $lib 'socketpair' ([int]) @([int], [int], [int], $I)
+        Close = Get-NativeExport $lib 'close' ([int]) @([int])
+        Dup = Get-NativeExport $lib 'fcntl' ([int]) @([int], [int], [int])
+        ActionsInit = Get-NativeExport $lib 'posix_spawn_file_actions_init' ([int]) @($I)
+        ActionsDestroy = Get-NativeExport $lib 'posix_spawn_file_actions_destroy' ([int]) @($I)
+        AddDup = Get-NativeExport $lib 'posix_spawn_file_actions_adddup2' ([int]) @($I, [int], [int])
+        AttrInit = Get-NativeExport $lib 'posix_spawnattr_init' ([int]) @($I)
+        AttrDestroy = Get-NativeExport $lib 'posix_spawnattr_destroy' ([int]) @($I)
+        SetGroup = Get-NativeExport $lib 'posix_spawnattr_setpgroup' ([int]) @($I, [int])
+        SetFlags = Get-NativeExport $lib 'posix_spawnattr_setflags' ([int]) @($I, [int16])
+        Spawn = Get-NativeExport $lib 'posix_spawn' ([int]) @($I, $I, $I, $I, $I, $I)
+        Send = Get-NativeExport $lib 'send' $I @([int], $I, $I, [int])
+        Receive = Get-NativeExport $lib 'recv' $I @([int], $I, $I, [int])
+        Wait = Get-NativeExport $lib 'waitpid' ([int]) @([int], $I, [int])
+        Kill = Get-NativeExport $lib 'kill' ([int]) @([int], [int])
+        Errno = Get-NativeExport $lib '__errno' $I
+    }
+    $result.Environment = [Runtime.InteropServices.NativeLibrary]::GetExport($script:Libraries[$lib], 'environ')
+    $result
+}
+
 function Get-ClipboardManager {
     Initialize-ClipboardIds
     $name = New-JavaString 'clipboard'
@@ -1070,5 +1115,6 @@ Export-ModuleMember -Function New-NativeFunction, Get-NativeExport, Write-Androi
     Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Get-AndroidTypeface, Get-AndroidSystemTypeface,
     Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
-    Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Test-CanvasHardware, Save-CanvasState,
+    Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,
+    Test-CanvasHardware, Save-CanvasState,
     Restore-CanvasState, Set-CanvasClip, Move-CanvasOrigin
