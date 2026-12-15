@@ -94,6 +94,14 @@ selecting its second option with Down, keyboard presentation, and child exit
 after the stop control. The final build ran 123 from rapid soft keyboard
 taps with composition enabled, deleted staged text, then ran 456 with the
 standard keyboard after changing the setting. The grid went from 49 by 51
-to 49 by 29 and back. A device code expired without approval. A fresh
-CodexDevice run reached device login. Authenticated execution is pending.
-Do not promote to main on the strength of a login prompt alone.
+to 49 by 29 and back. The second device-code attempt succeeded.
+The installed ARM64 client returned exit 0 from login status and confirmed
+ChatGPT sign-in. The read-only stdin task reached the service and returned
+a usage-limit error with exit 1. No arithmetic answer was produced. The
+client also warned about missing system bubblewrap (bundled fallback) and
+an unavailable Code Mode host. Tool execution remains unqualified.
+
+After quota resets, reopen CodexDevice from Apps. It checks login status
+before requesting any new authorization. The probe summarizes usage limits,
+preserves the native exit status and accepts -Diagnostics for verbose output.
+Require the explicit 2413 pass before reporting successful inference.
