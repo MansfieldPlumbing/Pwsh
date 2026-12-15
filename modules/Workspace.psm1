@@ -225,6 +225,109 @@ class ConsoleTabs : TabStrip {
     }
 }
 
+# Position is a fraction of available travel, not a phone coordinate.
+# Size 0 is standard, 1 large, 2 compact. Unplaced controls stay docked.
+class ControlDeck {
+    [string] $Path
+    [byte[]] $Data
+    [bool] $Editing
+    [int] $Selected
+    [int] $Width
+    [int] $Height
+    [int] $Unit
+    [double] $DownX
+    [double] $DownY
+    [double] $FromX
+    [double] $FromY
+    [bool] $Dragged
+    [bool] $Changed
+    [int] $Held
+
+    [void] Open([string] $File,[int] $Count) {
+        if ($Count -lt 0 -or $Count -gt 12) { throw 'Expected up to twelve controls' }
+        $this.Path = $File
+        $this.Data = [byte[]]::new(4*($Count+1))
+        $this.Data[0] = 1
+        if (![IO.File]::Exists($File)) { return }
+        try {
+            $saved = [IO.File]::ReadAllBytes($File)
+            if ($saved.Length -ne $this.Data.Length -or $saved[0] -ne 1) { return }
+            for ($i=1;$i -le $Count;$i++) {
+                if ($saved[$i*4] -gt 1 -or $saved[$i*4+3] -gt 2) { return }
+            }
+            $this.Data = $saved
+        }
+        catch { return }
+    }
+
+    [bool] Save() {
+        try {
+            $temp = $this.Path + '.tmp'
+            [IO.File]::WriteAllBytes($temp,$this.Data)
+            [IO.File]::Move($temp,$this.Path,$true)
+            return $true
+        }
+        catch { return $false }
+    }
+
+    [void] Reset() {
+        [Array]::Clear($this.Data,4,$this.Data.Length-4)
+        $this.Selected = 0
+        $this.Changed = $true
+    }
+
+    [double] Scale([int] $Id) {
+        $size = $this.Data[$Id*4+3]
+        if ($size -eq 1) { return 1.24 }
+        if ($size -eq 2) { return 0.82 }
+        return 1.0
+    }
+
+    [double] TravelX([int] $Id) { return [Math]::Max(1.0,$this.Width-$this.Unit*1.82*$this.Scale($Id)) }
+    [double] TravelY([int] $Id) { return [Math]::Max(1.0,$this.Height-$this.Unit*$this.Scale($Id)) }
+
+    [double] X([int] $Id) {
+        if ($this.Data[4*$Id] -ne 0) { return $this.TravelX($Id)*$this.Data[4*$Id+1]/255.0 }
+        $col = ($Id-1)%3
+        return [Math]::Clamp(($col+0.5)*$this.Width/3.0-$this.Unit*0.91,0.0,$this.TravelX($Id))
+    }
+
+    [double] Y([int] $Id) {
+        if ($this.Data[4*$Id] -ne 0) { return $this.TravelY($Id)*$this.Data[4*$Id+2]/255.0 }
+        $rows = [Math]::Ceiling(($this.Data.Length-4)/12.0)
+        $row = [Math]::Floor(($Id-1)/3.0)
+        return [Math]::Max(0.0,$this.Height-($rows-$row)*$this.Unit*1.25)
+    }
+
+    [void] Edit([int] $Id,[int] $Phase,[double] $Xpos,[double] $Ypos) {
+        if (!$this.Editing -or $Id -lt 1 -or $Id*4 -ge $this.Data.Length) { return }
+        if ($Phase -eq 0 -and !$this.Selected) {
+            $this.Selected = $Id
+            $this.DownX = $Xpos
+            $this.DownY = $Ypos
+            $this.FromX = $this.X($Id)
+            $this.FromY = $this.Y($Id)
+            $this.Dragged = $false
+            return
+        }
+        if ($Id -ne $this.Selected) { return }
+        if ($Phase -eq 3) { $this.Selected = 0; return }
+        $dx = $Xpos-$this.DownX
+        $dy = $Ypos-$this.DownY
+        if ($dx*$dx+$dy*$dy -gt $this.Unit*$this.Unit*0.01) { $this.Dragged = $true }
+        $at = $Id*4
+        if ($Phase -eq 1) {
+            if (!$this.Dragged) { $this.Data[$at+3] = [byte](($this.Data[$at+3]+1)%3) }
+            $this.Selected = 0
+        }
+        if (!$this.Dragged) { $dx = 0.0; $dy = 0.0 }
+        $this.Data[$at] = 1
+        $this.Data[$at+1] = [byte][Math]::Round([Math]::Clamp(($this.FromX+$dx)/$this.TravelX($Id),0.0,1.0)*255.0)
+        $this.Data[$at+2] = [byte][Math]::Round([Math]::Clamp(($this.FromY+$dy)/$this.TravelY($Id),0.0,1.0)*255.0)
+        $this.Changed = $true
+    }
+}
+
 # One application instance can outlive many presenters. These delegates bind
 # the exact PSC-emitted methods once. No event requires a name lookup in SMA.
 class PixelSession {
@@ -354,7 +457,16 @@ class AndroidSettings {
             $panel.Check('getId')
             if ($command -ge 101 -and $panel.Image -ne [IntPtr]::Zero) {
                 $panel.App.Input.Invoke($command-100)
+                $panel.App.Input.Invoke(100-$command)
                 $panel.RequestFrame()
+            }
+            elseif ($command -eq 25) {
+                $panel.Dismiss()
+                $panel.ShowControls = !$panel.ShowControls
+                $panel.PresentApp()
+            }
+            elseif ($command -eq 22 -or $command -eq 24) {
+                $panel.EditControls($command -eq 24)
             }
             elseif ($command -eq 20 -or $command -eq 21) {
                 $panel.Dismiss()
@@ -435,8 +547,104 @@ class AndroidSettings {
     [IntPtr] $KeyAction
     [IntPtr] $MetaState
 
+    [ControlDeck] $Deck
+    [bool] $ShowControls
+    [IntPtr] $RawX
+    [IntPtr] $RawY
+
+    [void] FloatProperty([IntPtr] $View,[string] $Method,[float] $Value) {
+        $this.Set($View,$Method,'(F)V',[IntPtr]::new([BitConverter]::SingleToInt32Bits($Value)))
+    }
+
+    [void] AddControl([IntPtr] $Parent,[IntPtr] $View) {
+        $this.Set($View,'setOnTouchListener','(Landroid/view/View$OnTouchListener;)V',$this.Peer)
+        $this.FloatProperty($View,'setPivotX',0.0)
+        $this.FloatProperty($View,'setPivotY',0.0)
+        $this.FloatProperty($View,'setAlpha',0.90)
+        $this.Pad($View,0,0)
+        $cl = $this.GetObjectClass.Invoke($this.Env,$Parent)
+        $this.Check('FrameLayout')
+        $method = $this.Lookup($cl,'addView','(Landroid/view/View;II)V')
+        $arg = [Runtime.InteropServices.Marshal]::AllocHGlobal(24)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteIntPtr($arg,$View)
+            [Runtime.InteropServices.Marshal]::WriteInt64($arg,8,[long]($this.Deck.Unit*1.82))
+            [Runtime.InteropServices.Marshal]::WriteInt64($arg,16,[long]$this.Deck.Unit)
+            $this.CallVoidMethodA.Invoke($this.Env,$Parent,$method,$arg)
+            $this.Check('add control')
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($arg) }
+    }
+
+    [void] Position([IntPtr] $View,[int] $Id) {
+        $scale = [float]$this.Deck.Scale($Id)
+        $this.FloatProperty($View,'setScaleX',$scale)
+        $this.FloatProperty($View,'setScaleY',$scale)
+        $this.FloatProperty($View,'setTranslationX',[float]$this.Deck.X($Id))
+        $this.FloatProperty($View,'setTranslationY',[float]$this.Deck.Y($Id))
+    }
+
+    [void] ArrangeControls() {
+        $frame = $this.Child(30)
+        $sizeX = $this.ReadInt($frame,$this.WidthId)
+        $sizeY = $this.ReadInt($frame,$this.HeightId)
+        if ($sizeX -lt 1 -or $sizeY -lt 1) { $this.RequestFrame(); return }
+        $this.Deck.Width = $sizeX
+        $this.Deck.Height = $sizeY
+        for ($i=1;$i*4 -lt $this.Deck.Data.Length;$i++) {
+            $this.Position($this.Child(100+$i),$i)
+        }
+    }
+
+    [void] EditControls([bool] $Reset) {
+        if ($Reset) { $this.Deck.Reset(); $this.ArrangeControls() }
+        else { $this.Deck.Editing = !$this.Deck.Editing }
+        $this.Deck.Selected = 0
+        $label = 'Edit controls'
+        $hint = 'Drag the surface or use the controls'
+        if ($this.Deck.Editing) {
+            $label = 'Done'
+            $hint = 'Drag to move. Tap to resize.'
+        }
+        elseif (!$this.Deck.Save()) { $hint = 'Layout applies until restart' }
+        $this.Label($this.Child(22),'setText',$label)
+        $this.Label($this.Child(23),'setText',$hint)
+    }
+
+    [byte] ControlTouch([IntPtr] $View,[IntPtr] $EventRef,[int] $Action) {
+        $type = $this.GetObjectClass.Invoke($this.Env,$View)
+        $this.Check('control')
+        $id = $this.ReadInt($View,$this.Lookup($type,'getId','()I'))-100
+        if ($id -le 0 -or $id*4 -ge $this.Deck.Data.Length) { return 0 }
+        if ($this.IsSameObject.Invoke($this.Env,$View,$this.Child(100+$id)) -eq 0) { return 0 }
+        $mask = 1 -shl $id
+        if ($this.Deck.Editing) {
+            $x = $this.CallFloatMethodA.Invoke($this.Env,$EventRef,$this.RawX,[IntPtr]::Zero)
+            $this.Check('raw X')
+            $y = $this.CallFloatMethodA.Invoke($this.Env,$EventRef,$this.RawY,[IntPtr]::Zero)
+            $this.Check('raw Y')
+            $this.Deck.Edit($id,$Action,$x,$y)
+            $this.Position($View,$id)
+        }
+        elseif ($Action -eq 0) {
+            $this.Deck.Held = $this.Deck.Held -bor $mask
+            $this.Set($View,'setPressed','(Z)V',[IntPtr]::new(1))
+            $this.App.Input.Invoke($id)
+            $this.RequestFrame()
+        }
+        elseif (($Action -eq 1 -or $Action -eq 3) -and ($this.Deck.Held -band $mask)) {
+            $this.Deck.Held = $this.Deck.Held -band (-bnot $mask)
+            $this.Set($View,'setPressed','(Z)V',[IntPtr]::Zero)
+            $this.App.Input.Invoke(-$id)
+            $this.RequestFrame()
+        }
+        return 1
+    }
+
     [void] ConnectInput([IntPtr] $ImageClass) {
         $motion = $this.PlatformClass('android/view/MotionEvent')
+        $this.RawX = $this.Lookup($motion,'getRawX','()F')
+        $this.RawY = $this.Lookup($motion,'getRawY','()F')
         $this.ActionId = $this.Lookup($motion,'getActionMasked','()I')
         $this.IndexId = $this.Lookup($motion,'getActionIndex','()I')
         $this.CountId = $this.Lookup($motion,'getPointerCount','()I')
@@ -487,8 +695,16 @@ class AndroidSettings {
         $panel = [AndroidSettings]::Current
         if ($null -eq $panel -or $panel.Env -ne $ThreadEnv) { return 0 }
         try {
-            if (!$panel.Accept($Sender,$View)) { return 0 }
+            if ($panel.Image -eq [IntPtr]::Zero -or !$panel.App.Running) { return 0 }
+            if ($panel.IsSameObject.Invoke($ThreadEnv,$Sender,$panel.Peer) -eq 0) { return 0 }
             $action = $panel.ReadInt($EventRef,$panel.ActionId)
+            if ($action -eq 0) {
+                $panel.Set($panel.Child(30),'requestDisallowInterceptTouchEvent','(Z)V',[IntPtr]::new(1))
+            }
+            if ($panel.IsSameObject.Invoke($ThreadEnv,$View,$panel.Image) -eq 0) {
+                return $panel.ControlTouch($View,$EventRef,$action)
+            }
+            if ($panel.Deck.Editing) { return 1 }
             $index = $panel.ReadInt($EventRef,$panel.IndexId)
             $count = $panel.ReadInt($EventRef,$panel.CountId)
             $time = $panel.CallLongMethodA.Invoke($ThreadEnv,$EventRef,$panel.TimeId,[IntPtr]::Zero)
@@ -575,6 +791,14 @@ class AndroidSettings {
     [void] Pause() {
         $this.App.Running = $false
         $this.App.Pointer.Invoke(3,-1,0.0,0.0,0L)
+        if ($null -ne $this.Deck) {
+            for ($i=1;$i*4 -lt $this.Deck.Data.Length;$i++) {
+                if ($this.Deck.Held -band (1 -shl $i)) { $this.App.Input.Invoke(-$i) }
+            }
+            $this.Deck.Held = 0
+            $this.Deck.Selected = 0
+            if ($this.Deck.Changed -and !$this.Deck.Save()) { $this.Log.Invoke('Control layout save failed') }
+        }
         $this.App.Last = 0
         if ($this.Queued) {
             $this.Queued = $false
@@ -606,6 +830,7 @@ class AndroidSettings {
             $panel.Queued = $false
             $session = $panel.App
             if (!$session.Running) { return }
+            if ($panel.Deck.Width -eq 0) { $panel.ArrangeControls() }
             $more = $session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
             $pin = [Runtime.InteropServices.GCHandle]::Alloc($session.Pixels,[Runtime.InteropServices.GCHandleType]::Pinned)
             try { $panel.SetIntArrayRegion.Invoke($ThreadEnv,$panel.Colors,0,$session.Pixels.Length,$pin.AddrOfPinnedObject()) }
@@ -629,16 +854,36 @@ class AndroidSettings {
         $list = $this.Widget('android/widget/LinearLayout')
         $this.Set($list,'setOrientation','(I)V',[IntPtr]::new(1))
         $this.Heading($list,10,$labels[0],26.0)
-        $this.AttachImage($list)
-        $bar = [IntPtr]::Zero
-        for ($i=1;$i -lt $labels.Length;$i++) {
-            if (($i-1)%3 -eq 0) {
-                $bar = $this.Widget('android/widget/LinearLayout')
-                $this.Set($bar,'setGravity','(I)V',[IntPtr]::new(17))
-                $this.Pad($bar,0,[int]($this.LineHeight * 0.12))
-                $this.Set($list,'addView','(Landroid/view/View;)V',$bar)
-            }
-            $this.AddRow($bar,100+$i,$labels[$i],$false)
+        $count = 0
+        if ($this.ShowControls) {
+            $count = $labels.Length-1
+            $this.Heading($list,23,'Drag the surface or use the controls',14.0)
+        }
+        $frame = $this.Widget('android/widget/FrameLayout')
+        $this.Set($frame,'setId','(I)V',[IntPtr]::new(30))
+        $body = $this.Widget('android/widget/LinearLayout')
+        $this.Set($body,'setOrientation','(I)V',[IntPtr]::new(1))
+        $this.AttachImage($body)
+        $this.Deck = [ControlDeck]::new()
+        $layoutKey = $this.App.Frame.Method.Module.ModuleVersionId.ToString()
+        $this.Deck.Open($this.Workspace.Settings.Path+'.'+$layoutKey+'.controls',$count)
+        $this.Deck.Unit = [int]($this.LineHeight*1.7)
+        $reserve = $this.Widget('android/view/View')
+        $room = [int]([Math]::Ceiling($count/3.0)*$this.Deck.Unit*1.25)
+        $this.Set($reserve,'setMinimumHeight','(I)V',[IntPtr]::new($room))
+        $this.Set($body,'addView','(Landroid/view/View;)V',$reserve)
+        $this.Set($frame,'addView','(Landroid/view/View;)V',$body)
+        for ($i=1;$i -le $count;$i++) {
+            $this.AddRow($frame,100+$i,$labels[$i],$false)
+        }
+        $this.Set($list,'addView','(Landroid/view/View;)V',$frame)
+        if ($count -gt 0) {
+            $this.AddRow($list,25,'Hide controls',$false)
+            $this.AddRow($list,22,'Edit controls',$false)
+            $this.AddRow($list,24,'Reset layout',$false)
+        }
+        elseif ($labels.Length -gt 1) {
+            $this.AddRow($list,25,'Show controls',$false)
         }
         $this.AddRow($list,21,'Workspace',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
@@ -882,7 +1127,10 @@ class AndroidSettings {
         }
         if ($Checked) { $this.Set($view,'setChecked','(Z)V',[IntPtr]::new(1)) }
         $this.Set($view,'setOnClickListener','(Landroid/view/View$OnClickListener;)V',$this.Peer)
-        $this.Set($Parent,'addView','(Landroid/view/View;)V',$view)
+        if ($Id -ge 101) {
+            $this.AddControl($Parent,$view)
+        }
+        else { $this.Set($Parent,'addView','(Landroid/view/View;)V',$view) }
     }
 
     [void] Show() {

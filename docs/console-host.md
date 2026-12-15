@@ -182,7 +182,7 @@ A public PixelApp class supplies a parameterless constructor and these methods.
 | Member | Meaning |
 | --- | --- |
 | `[string[]] Labels()` | Title followed by short action labels |
-| `[void] Input([int] $Command)` | One-based action number |
+| `[void] Input([int] $Command)` | One-based action number on press, negative on release or cancellation |
 | `[void] Pointer([int] $Phase,[int] $Id,[double] $X,[double] $Y,[long] $TimeMs)` | Android masked action, stable pointer ID, logical pixel position and device event time |
 | `[bool] Key([int] $Code,[int] $Action,[int] $Meta)` | Receive a key and return whether it was consumed |
 | `[bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds)` | Fill the borrowed row-major ARGB buffer and request another frame only if needed |
@@ -196,11 +196,57 @@ The same state survives Workspace and re-entry within the activity. Starting
 PowerShell hands the activity to the existing console. Process restoration
 and returning from the console to this application are separate work.
 
-Cube studio adapts Rubiks.ps1 from the owner's porting specimens. It retains
-the vector and matrix types, cubies, face geometry, depth sorting, lighting
-and snapped turns. Drag on a visible face to turn a slice, drag outside
-to orbit, or use T, R, F, Space and Backspace. It is a scoped study of the
-original. Shuffle and free-angle drag previews remain outside this sample.
+Cube adapts Rubiks.ps1 from the owner's porting specimens. It retains
+the vector and matrix types, cubies, face geometry and lighting. Drag a
+face to preview a turn. Sliding 30% of the shorter view dimension gives a
+quarter turn. Reverse before lifting to pull the slice back. Release snaps
+to the nearest quarter turn and cancellation returns it to the start.
+Drag outside to orbit or use T, R, F, Space and Backspace. Shuffle remains
+outside this sample. The original script controls the whole Android
+activity through AndroidSMA and needs adaptation for a tab.
+
+Show controls opens the optional button layout. Choose Edit controls, drag
+a button to move it or tap to cycle its size, then choose Done. Positions
+are relative to available travel. The workspace stores the layout under
+the app assembly's module ID, so replacing the app can reset the layout.
+
+The scanner interpolates reciprocal depth per pixel. The winning face also
+owns hit testing. Test-CubeVisibility independently computes triangle depth
+at sampled pixel centers. Test-PscPixels exercises this during rear turns,
+including a deliberately damaged frame.
+
+Run a trusted app directly from source on the development host with
+PowerShell 7.7 and PSC. The runspace interprets the driver and PSC lowers
+the source type declarations in memory. This executes selected classes,
+skipping top-level script statements. The driver reports frame digests.
+An optional -Inspect script block receives app, pixels, time and action.
+
+```powershell
+./tools/Invoke-PixelGesture.ps1 -PscPath C:/dev/psc/PSC.ps1 -Events @(
+    @(0,'down',260,90), @(80,'move',335,90), @(1080,'hold'),
+    @(1200,'move',271,90), @(1220,'up',271,90), @(1600,'hold')
+)
+```
+
+Points use a 512 by 512 surface. The optional fifth entry is the pointer
+ID. Times are absolute milliseconds. This is a headless replay on the
+host. The device package still uses ahead-of-launch compilation.
+
+### Planned workspace actions
+
+Opening a script keeps its source tab available. Run in tab should open
+a sibling presentation with its own input, lifecycle and state. Offer
+interpreted, hybrid or compiled execution only where supported. A script
+that takes over the activity needs a compatible presenter first.
+
+Export APK should build from the same source snapshot and selected runtime.
+The project owns its application ID, version and signing identity. Keep the
+Pwsh signing pin isolated. After verifying the exported package, offer
+Install as a separate action through Android's installer. Declining or
+cancelling installation leaves the exported file available. These actions
+are design targets. The current builder runs on the development host.
+
+### Device checks
 
 The first OnePlus test APK (SHA-256
 `0593E9507171E5BB6A0B3CFC5F5B73BD6BAF7F2DEA8B0C302BC60F8EE7F676EE`)

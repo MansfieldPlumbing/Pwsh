@@ -167,7 +167,7 @@ class RubiksTwist {
 class CubeFace {
     [double[]] $X = [double[]]::new(4)
     [double[]] $Y = [double[]]::new(4)
-    [double] $Depth
+    [double[]] $Inverse = [double[]]::new(4)
     [int] $Color
     [RubiksCubie] $Piece
     [RubiksVec3] $Normal
@@ -186,7 +186,7 @@ class CubeFace {
 
     # Fill a projected convex face at pixel centers. The inset keeps the
     # plastic seam visible at different presentation scales.
-    [void] Paint([int[]] $Pixels,[int] $Width,[int] $Height) {
+    [void] Paint([int[]] $Pixels,[int] $Width,[int] $Height,[double[]] $ZBuffer,[int[]] $Owners,[int] $Index) {
         $lo = $this.Y[0]; $hi = $lo
         for ($i=1;$i -lt 4;$i++) {
             $lo = [Math]::Min($lo,$this.Y[$i])
@@ -196,19 +196,34 @@ class CubeFace {
         $last = [Math]::Min($Height,[int][Math]::Ceiling($hi-0.5))
         for ($row=$first; $row -lt $last; $row++) {
             $scan = $row+0.5
-            $left = [double]$Width; $right = 0.0
+            $left = 1.0e9; $right = -1.0e9
+            $nearLeft = 0.0; $nearRight = 0.0
             for ($i=0;$i -lt 4;$i++) {
                 $j = ($i+1) -band 3
                 $a = $this.Y[$i]; $b = $this.Y[$j]
                 if (($a -le $scan) -eq ($b -le $scan)) { continue }
-                $crossing = $this.X[$i]+($scan-$a)*($this.X[$j]-$this.X[$i])/($b-$a)
-                $left = [Math]::Min($left,$crossing)
-                $right = [Math]::Max($right,$crossing)
+                $t = ($scan-$a)/($b-$a)
+                $crossing = $this.X[$i]+$t*($this.X[$j]-$this.X[$i])
+                $z = $this.Inverse[$i]+$t*($this.Inverse[$j]-$this.Inverse[$i])
+                if ($crossing -lt $left) { $left=$crossing; $nearLeft=$z }
+                if ($crossing -gt $right) { $right=$crossing; $nearRight=$z }
             }
             $begin = [Math]::Max(0,[int][Math]::Ceiling($left-0.5))
             $end = [Math]::Min($Width,[int][Math]::Ceiling($right-0.5))
             $offset = $row*$Width
-            for ($col=$begin;$col -lt $end;$col++) { $Pixels[$offset+$col] = $this.Color }
+            if ($begin -ge $end) { continue }
+            # Reciprocal camera depth varies linearly across a projected plane.
+            $step = ($nearRight-$nearLeft)/($right-$left)
+            $value = $nearLeft+($begin+0.5-$left)*$step
+            for ($col=$begin;$col -lt $end;$col++) {
+                $at = $offset+$col
+                if ($value -gt $ZBuffer[$at]) {
+                    $ZBuffer[$at] = $value
+                    $Owners[$at] = $Index
+                    $Pixels[$at] = $this.Color
+                }
+                $value += $step
+            }
         }
     }
 }
@@ -220,6 +235,12 @@ class PixelApp {
     [RubiksVec3] $Light
     [RubiksTwist] $Move
     [double] $Elapsed
+    [double] $Travel
+    [double] $TriggerX
+    [double] $TriggerY
+    [double] $Fraction
+    [double] $Target
+    [bool] $Held
     [double] $Yaw
     [bool] $Spin
 
@@ -239,7 +260,7 @@ class PixelApp {
     }
 
     [string[]] Labels() {
-        return [string[]]@('Cube studio','Top','Right','Front','Spin','Reset')
+        return [string[]]@('Cube','Top','Right','Front','Spin','Reset')
     }
 
     [void] Reset() {
@@ -253,6 +274,9 @@ class PixelApp {
                 }
             }
         }
+        $this.Primary = -1
+        $this.Grab = $null
+        $this.Held = $false
         $this.Pitch = 0.45
         $this.Yaw = -0.55
         $this.Move = $null
@@ -261,6 +285,9 @@ class PixelApp {
     }
 
     [int] $Visible
+    [double[]] $Depths
+    [int[]] $Owners
+    [int] $Stride
     [int] $Primary = -1
     [double] $StartX
     [double] $StartY
@@ -282,27 +309,35 @@ class PixelApp {
 
     [void] Pointer([int] $Action,[int] $Id,[double] $X,[double] $Y,[long] $TimeMs) {
         if ($Action -eq 3 -or (($Action -eq 1 -or $Action -eq 6) -and $Id -eq $this.Primary)) {
+            if ($this.Held) {
+                if ($Action -ne 3) { $this.Track($X-$this.StartX,$Y-$this.StartY) }
+                $this.Target = [Math]::Round($this.Fraction)
+                if ($Action -eq 3) { $this.Target = 0.0 }
+                $this.Held = $false
+                $this.Elapsed = 0.0
+            }
             $this.Primary = -1
             $this.Grab = $null
             return
         }
         if ($Action -eq 0) {
+            if ($null -ne $this.Move) { return }
             $this.Primary = $Id
             $this.StartX = $X
             $this.StartY = $Y
             $this.Grab = $null
             $this.Spin = $false
-            for ($i=$this.Visible-1;$i -ge 0;$i--) {
-                $face = $this.Faces[$i]
-                if ($face.Hit($X,$Y)) {
+            if ($X -ge 0 -and $X -lt $this.Stride -and $Y -ge 0 -and $Y*$this.Stride -lt $this.Owners.Length) {
+                $at = [int][Math]::Floor($Y)*$this.Stride+[int][Math]::Floor($X)
+                if ($this.Depths[$at] -gt 0.0) {
+                    $face = $this.Faces[$this.Owners[$at]]
                     $this.Grab = $face.Piece
                     $this.DragNormal = $face.Normal
-                    break
                 }
             }
             return
         }
-        if ($Id -ne $this.Primary -or $Action -ne 2 -or $null -ne $this.Move) { return }
+        if ($Id -ne $this.Primary -or $Action -ne 2) { return }
         $dx = $X-$this.StartX; $dy = $Y-$this.StartY
         if ($null -eq $this.Grab) {
             $this.Yaw += $dx * 0.01
@@ -310,6 +345,7 @@ class PixelApp {
             $this.StartX = $X; $this.StartY = $Y
             return
         }
+        if ($this.Held) { $this.Track($dx,$dy); return }
         if ($dx*$dx+$dy*$dy -lt 64.0) { return }
         # Rubiks.ps1: choose the strongest projected tangent and use the
         # world-space cross product to identify the touched slice.
@@ -329,15 +365,26 @@ class PixelApp {
             elseif ([Math]::Abs($turn.Y) -gt 0.5) { $this.Move = [RubiksTwist]::new(1,[int]$pos.Y,$sign*[Math]::Sign($turn.Y)) }
             else { $this.Move = [RubiksTwist]::new(2,[int]$pos.Z,$sign*[Math]::Sign($turn.Z)) }
         }
-        $this.Elapsed = 0.0
-        $this.Primary = -1
-        $this.Grab = $null
+        if ($null -eq $this.Move) { return }
+        # Match Rubiks.ps1. Project onto the initial drag direction, including reversal.
+        $length = [Math]::Sqrt($dx*$dx+$dy*$dy)
+        $this.TriggerX = $dx/$length
+        $this.TriggerY = $dy/$length
+        $this.Held = $true
+        $this.Track($dx,$dy)
+    }
+
+    [void] Track([double] $DX,[double] $DY) {
+        $this.Fraction = [Math]::Clamp(($DX*$this.TriggerX+$DY*$this.TriggerY)/$this.Travel,-1.0,1.0)
     }
 
     [void] Input([int] $Command) {
         if ($Command -eq 5) { $this.Reset(); return }
+        if ($Command -le 0 -or $this.Primary -ge 0) { return }
         if ($Command -eq 4) { $this.Spin = !$this.Spin; return }
         if ($null -ne $this.Move) { return }
+        $this.Fraction = 0.0
+        $this.Target = 1.0
         if ($Command -eq 1) { $this.Move = [RubiksTwist]::new(1,1,-1) }
         if ($Command -eq 2) { $this.Move = [RubiksTwist]::new(0,1,-1) }
         if ($Command -eq 3) { $this.Move = [RubiksTwist]::new(2,1,-1) }
@@ -345,17 +392,23 @@ class PixelApp {
     }
 
     [bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds) {
+        $this.Travel = [Math]::Min($Width,$Height)*0.30
         if ($this.Spin) { $this.Yaw += $Seconds * 0.85 }
         $view = [RubiksMat4]::Multiply([RubiksMat4]::RotationX($this.Pitch),[RubiksMat4]::RotationY($this.Yaw))
         $rot = [RubiksMat4]::Identity()
         $done = $false
         if ($null -ne $this.Move) {
-            $this.Elapsed = [Math]::Min(1.0,$this.Elapsed + $Seconds / 0.34)
-            $angle = $this.Move.Dir * [Math]::PI * 0.5 * $this.Elapsed * $this.Elapsed * (3.0-2.0*$this.Elapsed)
+            $progress = $this.Fraction
+            if (!$this.Held) {
+                $duration = 0.09 + 0.25*[Math]::Abs($this.Target-$this.Fraction)
+                $this.Elapsed = [Math]::Min(1.0,$this.Elapsed + $Seconds / $duration)
+                $progress += ($this.Target-$this.Fraction)*$this.Elapsed*$this.Elapsed*(3.0-2.0*$this.Elapsed)
+                $done = $this.Elapsed -ge 1.0
+            }
+            $angle = $this.Move.Dir * [Math]::PI * 0.5 * $progress
             if ($this.Move.Axis -eq 0) { $rot = [RubiksMat4]::RotationX($angle) }
             elseif ($this.Move.Axis -eq 1) { $rot = [RubiksMat4]::RotationY($angle) }
             else { $rot = [RubiksMat4]::RotationZ($angle) }
-            $done = $this.Elapsed -ge 1.0
             if ($done) { $rot.Snap() }
         }
         $count = 0
@@ -397,26 +450,24 @@ class PixelApp {
                 $green = [int]((($rgb -shr 8) -band 255)*$shade)
                 $blue = [int](($rgb -band 255)*$shade)
                 $face.Color = 0xff000000 -bor ($red -shl 16) -bor ($green -shl 8) -bor $blue
-                $face.Depth = 0.0
                 for ($k=0;$k -lt 4;$k++) {
                     $depth = $eye.Z-$points[$k].Z
-                    $face.Depth += $depth
+                    $face.Inverse[$k] = 1.0/$depth
                     $face.X[$k] = $Width*0.5 + $points[$k].X*$focal/$depth
                     $face.Y[$k] = $Height*0.5 - $points[$k].Y*$focal/$depth
                 }
-                $j = $count
-                while ($j -gt 0 -and $this.Faces[$j-1].Depth -lt $face.Depth) {
-                    $this.Faces[$j] = $this.Faces[$j-1]
-                    $j--
-                }
-                $this.Faces[$j] = $face
                 $count++
             }
         }
-        for ($i=0;$i -lt $Pixels.Length;$i++) { $Pixels[$i]=0xff111419 }
-        for ($i=0;$i -lt $count;$i++) { $this.Faces[$i].Paint($Pixels,$Width,$Height) }
+        if ($null -eq $this.Depths -or $this.Depths.Length -ne $Pixels.Length) {
+            $this.Depths = [double[]]::new($Pixels.Length)
+            $this.Owners = [int[]]::new($Pixels.Length)
+        }
+        $this.Stride = $Width
+        for ($i=0;$i -lt $Pixels.Length;$i++) { $Pixels[$i]=0xff111419; $this.Depths[$i]=0.0 }
+        for ($i=0;$i -lt $count;$i++) { $this.Faces[$i].Paint($Pixels,$Width,$Height,$this.Depths,$this.Owners,$i) }
         $this.Visible = $count
         if ($done) { $this.Move = $null }
-        return $this.Spin -or $null -ne $this.Move
+        return $this.Spin -or (!$this.Held -and $null -ne $this.Move)
     }
 }
