@@ -858,7 +858,6 @@ function Get-AndroidProcessBindings {
         Kill = Get-NativeExport $lib 'kill' ([int]) @([int], [int])
         Errno = Get-NativeExport $lib '__errno' $I
     }
-    $result.Environment = [Runtime.InteropServices.NativeLibrary]::GetExport($script:Libraries[$lib], 'environ')
     $result
 }
 

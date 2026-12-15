@@ -76,6 +76,8 @@ resolves that name in Android's installer-owned `nativeLibraryDir` and
 passes the arguments directly to bionic `posix_spawn`. Stdio is redirected
 through Unix stream sockets. The worker sends the provided UTF-8 input
 followed by EOF and drains stdout and stderr independently.
+The launcher passes a snapshot of PowerShell's process environment to
+`posix_spawn`, including app-private paths established by the host.
 
 On the build host, run `./tools/Test-ConsoleNative.ps1` to check argument
 marshalling, partial writes, split UTF-8 output, exit status and resource

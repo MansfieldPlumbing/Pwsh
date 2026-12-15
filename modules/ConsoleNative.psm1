@@ -9,12 +9,30 @@ function Assert-SpawnResult([int] $ErrorNumber, [string] $Operation) {
     if ($ErrorNumber -ne 0) { throw "$Operation failed (errno $ErrorNumber)." }
 }
 
+function New-NativeStringVector([string[]] $Values, [Collections.Generic.List[IntPtr]] $Strings) {
+    $m = $script:Marshal
+    $word = [IntPtr]::Size
+    $vector = $m::AllocHGlobal(($Values.Count + 1) * $word)
+    try {
+        for ($i = 0; $i -lt $Values.Count; $i++) {
+            if ($Values[$i].Contains([char]0)) { throw 'Native arguments and environment values cannot contain a NUL character.' }
+            $address = $m::StringToCoTaskMemUTF8($Values[$i])
+            $Strings.Add($address)
+            $m::WriteIntPtr($vector, $i * $word, $address)
+        }
+        $m::WriteIntPtr($vector, $Values.Count * $word, [IntPtr]::Zero)
+        $vector
+    }
+    catch { $m::FreeHGlobal($vector); throw }
+}
+
 function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
     $native = $script:Native
     $m = $script:Marshal
     $word = [IntPtr]::Size
     $memory = [IntPtr]::Zero
     $argv = [IntPtr]::Zero
+    $envp = [IntPtr]::Zero
     $strings = [Collections.Generic.List[IntPtr]]::new()
     $parents = $Child.Fds
     $children = [int[]]@(-1, -1, -1)
@@ -47,23 +65,19 @@ function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
             Assert-SpawnResult ($native.AddDup.Invoke($actions, $children[$i], $i)) 'posix_spawn_file_actions_adddup2'
         }
 
-        $values = @($Path) + $Arguments
-        $argv = $m::AllocHGlobal(($values.Count + 1) * $word)
-        foreach ($value in $values) {
-            if ($value.Contains([char]0)) { throw 'Native arguments cannot contain a NUL character.' }
-            $address = $m::StringToCoTaskMemUTF8($value)
-            $strings.Add($address)
-            $m::WriteIntPtr($argv, ($strings.Count - 1) * $word, $address)
-        }
-        $m::WriteIntPtr($argv, $strings.Count * $word, [IntPtr]::Zero)
-        $environment = $m::ReadIntPtr($native.Environment)
-        $result = $native.Spawn.Invoke($scratch, $strings[0], $actions, $attr, $argv, $environment)
+        $argv = New-NativeStringVector (@($Path) + $Arguments) $strings
+        # Managed environment changes on Android are absent from libc environ.
+        # Pass the same process environment PowerShell sees to the native child.
+        $variables = @([Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+        $envp = New-NativeStringVector $variables $strings
+        $result = $native.Spawn.Invoke($scratch, $strings[0], $actions, $attr, $argv, $envp)
         if ($result -eq 0) { $Child.Id = $m::ReadInt32($scratch) }
         else { Assert-SpawnResult $result 'posix_spawn' }
     }
     finally {
         foreach ($fd in $children) { if ($fd -ge 0) { [void]$native.Close.Invoke($fd) } }
         foreach ($address in $strings) { $m::FreeCoTaskMem($address) }
+        if ($envp -ne [IntPtr]::Zero) { $m::FreeHGlobal($envp) }
         if ($argv -ne [IntPtr]::Zero) { $m::FreeHGlobal($argv) }
         if ($attrReady) { [void]$native.AttrDestroy.Invoke($attr) }
         if ($actionsReady) { [void]$native.ActionsDestroy.Invoke($actions) }
