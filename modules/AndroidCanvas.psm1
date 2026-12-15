@@ -45,32 +45,44 @@ $script:Emit = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly(
 $script:DelegateTypes = @{}
 
 function Get-NativeDelegateType {
-    param([Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @())
-    $key = $Return.FullName + '(' + (@(foreach ($t in $Parameters) { $t.FullName }) -join ',') + ')'
+    param([Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @(), [switch] $CaptureError)
+    $key = $Return.FullName + '(' + (@(foreach ($t in $Parameters) { $t.FullName }) -join ',') + '):' + $CaptureError.IsPresent
     if (-not $script:DelegateTypes.ContainsKey($key)) {
         $b = $script:Emit.DefineType("AndroidCanvas.Call$($script:DelegateTypes.Count)", [Reflection.TypeAttributes]'Public,Sealed', [MulticastDelegate])
         $b.DefineConstructor([Reflection.MethodAttributes]'Public,HideBySig,SpecialName,RTSpecialName', [Reflection.CallingConventions]::Standard,
             [type[]]@([object], [IntPtr])).SetImplementationFlags([Reflection.MethodImplAttributes]'Runtime,Managed')
         $b.DefineMethod('Invoke', [Reflection.MethodAttributes]'Public,HideBySig,NewSlot,Virtual', $Return, $Parameters).SetImplementationFlags(
             [Reflection.MethodImplAttributes]'Runtime,Managed')
+        if ($CaptureError) {
+            # Capture errno as the unmanaged call returns. A subsequent
+            # managed-to-native call to __errno can see a different value.
+            $attribute = [Runtime.InteropServices.UnmanagedFunctionPointerAttribute]
+            $convention = [Runtime.InteropServices.CallingConvention]
+            $b.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
+                $attribute.GetConstructor([type[]]@($convention)),
+                [object[]]@([Runtime.InteropServices.CallingConvention]::Cdecl),
+                [Reflection.FieldInfo[]]@($attribute.GetField('SetLastError')),
+                [object[]]@($true)))
+        }
         $script:DelegateTypes[$key] = $b.CreateType()
     }
     $script:DelegateTypes[$key]
 }
 
 function New-NativeFunction {
-    param([Parameter(Mandatory)][IntPtr] $Address, [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @())
+    param([Parameter(Mandatory)][IntPtr] $Address, [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @(),
+          [switch] $CaptureError)
     if ($Address -eq [IntPtr]::Zero) { throw 'Cannot bind a null function address.' }
-    $Interop::GetDelegateForFunctionPointer($Address, (Get-NativeDelegateType $Return $Parameters))
+    $Interop::GetDelegateForFunctionPointer($Address, (Get-NativeDelegateType $Return $Parameters -CaptureError:$CaptureError))
 }
 
 # --- 2. Shared-library exports -------------------------------------------------
 $script:Libraries = @{}
 function Get-NativeExport {
     param([Parameter(Mandatory)][string] $Library, [Parameter(Mandatory)][string] $Name,
-          [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @())
+          [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @(), [switch] $CaptureError)
     if (-not $script:Libraries.ContainsKey($Library)) { $script:Libraries[$Library] = [Runtime.InteropServices.NativeLibrary]::Load($Library) }
-    New-NativeFunction ([Runtime.InteropServices.NativeLibrary]::GetExport($script:Libraries[$Library], $Name)) $Return $Parameters
+    New-NativeFunction ([Runtime.InteropServices.NativeLibrary]::GetExport($script:Libraries[$Library], $Name)) $Return $Parameters -CaptureError:$CaptureError
 }
 
 $I = [IntPtr]
@@ -841,9 +853,9 @@ function Get-AndroidProcessBindings {
     $lib = 'libc.so'
     $result = @{
         Directory = $path
-        SocketPair = Get-NativeExport $lib 'socketpair' ([int]) @([int], [int], [int], $I)
+        SocketPair = Get-NativeExport $lib 'socketpair' ([int]) @([int], [int], [int], $I) -CaptureError
         Close = Get-NativeExport $lib 'close' ([int]) @([int])
-        Dup = Get-NativeExport $lib 'fcntl' ([int]) @([int], [int], [int])
+        Dup = Get-NativeExport $lib 'fcntl' ([int]) @([int], [int], [int]) -CaptureError
         ActionsInit = Get-NativeExport $lib 'posix_spawn_file_actions_init' ([int]) @($I)
         ActionsDestroy = Get-NativeExport $lib 'posix_spawn_file_actions_destroy' ([int]) @($I)
         AddDup = Get-NativeExport $lib 'posix_spawn_file_actions_adddup2' ([int]) @($I, [int], [int])
@@ -852,11 +864,10 @@ function Get-AndroidProcessBindings {
         SetGroup = Get-NativeExport $lib 'posix_spawnattr_setpgroup' ([int]) @($I, [int])
         SetFlags = Get-NativeExport $lib 'posix_spawnattr_setflags' ([int]) @($I, [int16])
         Spawn = Get-NativeExport $lib 'posix_spawn' ([int]) @($I, $I, $I, $I, $I, $I)
-        Send = Get-NativeExport $lib 'send' $I @([int], $I, $I, [int])
-        Receive = Get-NativeExport $lib 'recv' $I @([int], $I, $I, [int])
-        Wait = Get-NativeExport $lib 'waitpid' ([int]) @([int], $I, [int])
+        Send = Get-NativeExport $lib 'send' $I @([int], $I, $I, [int]) -CaptureError
+        Receive = Get-NativeExport $lib 'recv' $I @([int], $I, $I, [int]) -CaptureError
+        Wait = Get-NativeExport $lib 'waitpid' ([int]) @([int], $I, [int]) -CaptureError
         Kill = Get-NativeExport $lib 'kill' ([int]) @([int], [int])
-        Errno = Get-NativeExport $lib '__errno' $I
     }
     $result
 }

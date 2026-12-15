@@ -51,14 +51,18 @@ function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
 
         for ($i = 0; $i -lt 3; $i++) {
             if ($native.SocketPair.Invoke(1, 0x80001, 0, $scratch) -lt 0) { # AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
-                Assert-SpawnResult ($m::ReadInt32($native.Errno.Invoke())) 'socketpair'
+                $errno = $m::GetLastPInvokeError()
+                throw "socketpair failed (errno $errno)."
             }
             $parents[$i] = $m::ReadInt32($scratch)
             $children[$i] = $m::ReadInt32($scratch, 4)
             if ($children[$i] -lt 3) {
                 # Keep each dup2 source away from the child's standard descriptors.
                 $moved = $native.Dup.Invoke($children[$i], 1030, 3) # F_DUPFD_CLOEXEC
-                if ($moved -lt 0) { Assert-SpawnResult ($m::ReadInt32($native.Errno.Invoke())) 'fcntl' }
+                if ($moved -lt 0) {
+                    $errno = $m::GetLastPInvokeError()
+                    throw "fcntl failed (errno $errno)."
+                }
                 [void]$native.Close.Invoke($children[$i])
                 $children[$i] = $moved
             }
@@ -154,9 +158,9 @@ function Invoke-PwshNative {
                     $sent = [long]$native.Send.Invoke($child.Fds[0], $memory, [IntPtr]$count, 0x4040) # MSG_DONTWAIT | MSG_NOSIGNAL
                     if ($sent -gt 0) { $inputOffset += $sent; $worked = $true }
                     elseif ($sent -lt 0) {
-                        $errno = $m::ReadInt32($native.Errno.Invoke())
+                        $errno = $m::GetLastPInvokeError()
                         if ($errno -in 32, 104) { $inputOffset = $inputBytes.Length } # child closed stdin
-                        elseif ($errno -notin 4, 11) { Assert-SpawnResult $errno 'send' }
+                        elseif ($errno -notin 4, 11) { throw "send failed (errno $errno)." }
                     }
                 }
                 if ($inputOffset -eq $inputBytes.Length -or $reaped) {
@@ -174,9 +178,9 @@ function Invoke-PwshNative {
                     continue
                 }
                 if ($count -lt 0) {
-                    $errno = $m::ReadInt32($native.Errno.Invoke())
+                    $errno = $m::GetLastPInvokeError()
                     if ($errno -eq 4 -or ($errno -eq 11 -and -not $reaped)) { continue }
-                    if ($errno -notin 11, 104) { Assert-SpawnResult $errno 'recv' }
+                    if ($errno -notin 11, 104) { throw "recv failed (errno $errno)." }
                 }
                 Write-NativeText $readers[$fd - 1] $buffer 0 $true $PSCmdlet
                 [void]$native.Close.Invoke($child.Fds[$fd])
@@ -191,9 +195,9 @@ function Invoke-PwshNative {
                     $global:LASTEXITCODE = if ($signal) { 128 + $signal } else { ($statusWord -shr 8) -band 0xff }
                 }
                 elseif ($waited -lt 0) {
-                    $errno = $m::ReadInt32($native.Errno.Invoke())
+                    $errno = $m::GetLastPInvokeError()
                     if ($errno -eq 10) { $reaped = $true } # ECHILD: never signal a PID we no longer own
-                    if ($errno -ne 4) { Assert-SpawnResult $errno 'waitpid' }
+                    if ($errno -ne 4) { throw "waitpid failed (errno $errno)." }
                 }
             }
             if (-not $worked -and -not $reaped) { [Threading.Thread]::Sleep(15) }
@@ -204,7 +208,7 @@ function Invoke-PwshNative {
             # Cancellation reaches this finally block via PowerShell's stop.
             [void]$native.Kill.Invoke(-$child.Id, 9)
             do { $waited = $native.Wait.Invoke($child.Id, $status, 0) }
-            while ($waited -lt 0 -and $m::ReadInt32($native.Errno.Invoke()) -eq 4)
+            while ($waited -lt 0 -and $m::GetLastPInvokeError() -eq 4)
             $global:LASTEXITCODE = 128 + 9
         }
         foreach ($fd in $child.Fds) { if ($fd -ge 0) { [void]$native.Close.Invoke($fd) } }

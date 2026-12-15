@@ -6,11 +6,10 @@ $directory = [IO.Directory]::CreateTempSubdirectory('pwsh-native-test-')
 $marker = Join-Path $directory.FullName 'libpwsh-tool-stdio.so'
 $marshal = [Runtime.InteropServices.Marshal]
 
-function New-NativeTestBindings($State, [IntPtr] $ErrorAddress) {
+function New-NativeTestBindings($State) {
     $marshal = [Runtime.InteropServices.Marshal]
     @{
         Directory = $directory.FullName
-        Errno = [Func[IntPtr]]{ $ErrorAddress }.GetNewClosure()
         SocketPair = [Func[int, int, int, IntPtr, int]]{
             param($domain, $type, $protocol, $addresses)
             if ($domain -ne 1 -or $type -ne 0x80001 -or $protocol -ne 0) { throw 'Expected close-on-exec Unix sockets.' }
@@ -66,7 +65,7 @@ function New-NativeTestBindings($State, [IntPtr] $ErrorAddress) {
             if ($fd -ne 10 -or $flags -ne 0x4040) { throw 'Expected a nonblocking write to stdin without SIGPIPE.' }
             if ($State.SendRetries -gt 0) {
                 $State.SendRetries--
-                $marshal::WriteInt32($ErrorAddress, 11)
+                $marshal::SetLastPInvokeError(11)
                 return [IntPtr](-1)
             }
             $n = [Math]::Min(2, [int]$count)
@@ -78,6 +77,11 @@ function New-NativeTestBindings($State, [IntPtr] $ErrorAddress) {
         Receive = [Func[int, IntPtr, IntPtr, int, IntPtr]]{
             param($fd, $buffer, $count, $flags)
             if ($fd -notin 12, 14 -or $flags -ne 0x40) { throw 'Expected nonblocking reads from stdout and stderr.' }
+            if ($fd -eq 12 -and $State.ReceiveRetries -gt 0) {
+                $State.ReceiveRetries--
+                $marshal::SetLastPInvokeError(11)
+                return [IntPtr](-1)
+            }
             $queue = $State.Streams[$fd]
             if (-not $queue.Count) { return [IntPtr]::Zero }
             $bytes = $queue.Dequeue()
@@ -89,7 +93,7 @@ function New-NativeTestBindings($State, [IntPtr] $ErrorAddress) {
             if ($child -ne 123) { throw "Tried to wait on unrelated PID $child." }
             $State.WaitFlags.Add($flags)
             if ($State.WaitError) {
-                $marshal::WriteInt32($ErrorAddress, $State.WaitError)
+                $marshal::SetLastPInvokeError($State.WaitError)
                 return -1
             }
             if ($flags -eq 1 -and -not $State.Closed.Contains(10)) { return 0 }
@@ -107,7 +111,7 @@ function New-NativeTestBindings($State, [IntPtr] $ErrorAddress) {
 
 function New-NativeTestState {
     @{
-        NextFd = 10; SendRetries = 1; SpawnError = 0; WaitError = 0; Killed = $false
+        NextFd = 10; SendRetries = 1; ReceiveRetries = 1; SpawnError = 0; WaitError = 0; Killed = $false
         ActionsDestroyed = 0; AttributesDestroyed = 0
         Input = [Collections.Generic.List[byte]]::new()
         Arguments = [Collections.Generic.List[string]]::new()
@@ -127,10 +131,8 @@ function Assert-ResourcesReleased($State) {
     }
 }
 
-$errorAddress = [IntPtr]::Zero
 $previousTestEnvironment = [Environment]::GetEnvironmentVariable('PWSH_NATIVE_TEST_ENV')
 try {
-    $errorAddress = $marshal::AllocHGlobal(4)
     [Environment]::SetEnvironmentVariable('PWSH_NATIVE_TEST_ENV', 'from worker')
     [IO.File]::WriteAllBytes($marker, [byte[]]::new(0))
 
@@ -138,7 +140,7 @@ try {
     $state.Streams[12].Enqueue([byte[]](0x61, 0xc3))
     $state.Streams[12].Enqueue([byte[]](0xa9, 13, 10, 0x62))
     $state.Streams[14].Enqueue([Text.Encoding]::UTF8.GetBytes("separate stderr`n"))
-    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress) -Force
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state) -Force
     $output = @(Invoke-PwshNative stdio -ArgumentList 'two words', '' -InputText 'partial writes' -ErrorAction SilentlyContinue -ErrorVariable nativeErrors)
     if ($state.Path -cne $marker -or $state.Arguments.Count -ne 3 -or
         $state.Arguments[1] -cne 'two words' -or $state.Arguments[2] -cne '' -or -not $state.ManagedEnvironmentPassed -or
@@ -160,7 +162,7 @@ try {
         $state.Streams[12].Enqueue($chunk)
     }
     $state.Streams[14].Enqueue([Text.Encoding]::UTF8.GetBytes("progress on stderr`n"))
-    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress) -Force
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state) -Force
     $output = @(Invoke-PwshNative stdio -InputText 'prompt' -Stderr Information -ErrorAction Stop -InformationVariable diagnostics)
     if ($output.Count -ne 2 -or $output[0] -cne $event -or $output[1] -cne '{"type":"turn.completed"}' -or
         $diagnostics.Count -ne 1 -or $diagnostics[0].MessageData -cne 'progress on stderr' -or
@@ -172,7 +174,7 @@ try {
 
     $state = New-NativeTestState
     $state.SpawnError = 13
-    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress) -Force
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state) -Force
     try { Invoke-PwshNative stdio; throw 'Spawn failure was not reported.' }
     catch { if ($_.Exception.Message -ne 'posix_spawn failed (errno 13).') { throw } }
     if ($state.Killed -or $state.WaitFlags.Count) { throw 'Spawn failure attempted to control a nonexistent child.' }
@@ -181,7 +183,7 @@ try {
 
     $state = New-NativeTestState
     $state.Streams[14].Enqueue([Text.Encoding]::UTF8.GetBytes("terminating stderr`n"))
-    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress) -Force
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state) -Force
     try { Invoke-PwshNative stdio -ErrorAction Stop; throw 'The terminating stderr error was lost.' }
     catch { if ($_.Exception.Message -ne 'terminating stderr') { throw } }
     if (-not $state.Killed -or $state.WaitFlags.Count -ne 1 -or $state.WaitFlags[0] -ne 0 -or $LASTEXITCODE -ne 137) {
@@ -192,7 +194,7 @@ try {
 
     $state = New-NativeTestState
     $state.WaitError = 10
-    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state $errorAddress) -Force
+    Import-Module $nativeModule -ArgumentList (New-NativeTestBindings $state) -Force
     try { Invoke-PwshNative stdio; throw 'Lost child was not reported.' }
     catch { if ($_.Exception.Message -ne 'waitpid failed (errno 10).') { throw } }
     if ($state.Killed -or $state.WaitFlags.Contains(0)) { throw 'Cleanup attempted to signal or reap a lost PID.' }
@@ -202,7 +204,6 @@ try {
 finally {
     Remove-Module ConsoleNative -ErrorAction SilentlyContinue
     [Environment]::SetEnvironmentVariable('PWSH_NATIVE_TEST_ENV', $previousTestEnvironment)
-    if ($errorAddress -ne [IntPtr]::Zero) { $marshal::FreeHGlobal($errorAddress) }
     [IO.File]::Delete($marker)
     $directory.Delete()
 }
