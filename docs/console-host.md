@@ -123,6 +123,20 @@ Record which metadata travels with the artifact and any runtime dependencies.
 Today's geometry receipt proves native execution and ELF exports only.
 Independent STS reflection over that library remains unverified.
 
+### Long-term target — an SMA-independent PowerShell runspace
+
+The end goal is an interactive runspace that executes SMA-compatible .ps1
+source through PSC's existing STS object model with SMA absent. VOM and the
+owner's Revoke repositories informed STS. Consult those priors to understand
+the design, keeping STS authoritative.
+
+Prove this separately from deferred SMA startup and native compilation.
+Run the same unmodified script in a fresh SMA reference process and in the
+independent runspace. Compare output objects, binding, errors, and state
+across successive submissions. Verify that a second runspace has isolated
+session state and that neither independent session loads SMA. Record gaps
+explicitly. Settings-first currently starts SMA when PowerShell is requested.
+
 ## Names
 
 A program that implements `PSHost` and runs an interactive console is a
