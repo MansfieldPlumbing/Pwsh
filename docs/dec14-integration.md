@@ -72,3 +72,28 @@ Test-ConsoleSession, Test-WorkspaceInput and Test-GraphicsCanvas. Run
 Test-PendingChanges before publishing. The external TypeScript reference
 vectors were unavailable on this workstation. The terminal and input tests
 use host-side fixtures and cannot establish Android IME or bionic behavior.
+
+## Qualification checkpoint
+
+Both ARM64 builds passed independent APK readback and v2 signature verification
+with the existing local test identity. No release signing inputs changed.
+
+| Test package | Bytes | APK SHA-256 |
+| --- | ---: | --- |
+| Base, PSC archive at local 8f251ba | 15,542,119 | B218A52D9D5A565524AE34DCD6EA45842A14461E4528F15FB6567BE072085B1A |
+| Debuggable with Codex | 142,113,097 | 2E49EB1A176FA94A3F9A2DD37AE6F523FD45558A59D76ACC6D19658E5E0690FF |
+
+The second build is installed on the OnePlus. The release and preview
+packages were left intact. The previous codextest profile is preserved as
+files/Profile.before-integration so its network diagnostic will not start
+an additional login on each launch. Both private probes survived updates.
+
+Physical observations in this integration series include CanvasDemo opening
+in a separate tab and switching from Touch to Colors, the Codex sign-in TUI
+selecting its second option with Down, keyboard presentation, and child exit
+after the stop control. The final build ran 123 from rapid soft keyboard
+taps with composition enabled, deleted staged text, then ran 456 with the
+standard keyboard after changing the setting. The grid went from 49 by 51
+to 49 by 29 and back. A device code expired without approval. A fresh
+CodexDevice run reached device login. Authenticated execution is pending.
+Do not promote to main on the strength of a login prompt alone.

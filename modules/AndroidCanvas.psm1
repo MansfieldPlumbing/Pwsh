@@ -708,6 +708,7 @@ $script:ClipIds = $null
 $script:HapticIds = @{}
 $script:Audio = $null
 $script:KeyIds = $null
+$script:EditorIds = @{ View = $null }
 $script:Monospace = [IntPtr]::Zero
 $script:ActivityDestroyCallback = $null
 $script:Draw = $null
@@ -1068,7 +1069,7 @@ function Get-KeyUnicode {
 
 function Join-AndroidDeadKey([int] $Accent, [int] $Scalar) {
     $k = $script:KeyIds
-    if (!$k.Dead) { $k.Dead = Get-JavaMethod $k.Class 'getDeadChar' '(II)I' -Static }
+    if (!$k.ContainsKey('Dead')) { $k.Dead = Get-JavaMethod $k.Class 'getDeadChar' '(II)I' -Static }
     $combined = Invoke-JavaCall $script:Jni.CallStaticIntMethodA $k.Class $k.Dead @($Accent,$Scalar)
     if ($combined) { return [char]::ConvertFromUtf32($combined) }
     return [char]::ConvertFromUtf32($Accent) + [char]::ConvertFromUtf32($Scalar)
@@ -1077,11 +1078,12 @@ function Join-AndroidDeadKey([int] $Accent, [int] $Scalar) {
 # A real EditText supplies Android's InputConnection. The workspace still
 # paints the editor. Keep preedit out of the command and PTY until committed.
 function Open-AndroidEditor {
-    if (!$script:EditorIds) {
+    if (!$script:EditorIds.ContainsKey('Edit')) {
         $edit = Get-JavaClass 'android/widget/EditText'
         $params = Get-JavaClass 'android/view/ViewGroup$LayoutParams'
         $connection = Get-JavaClass 'android/view/inputmethod/BaseInputConnection'
         $script:EditorIds = @{
+            View = $null
             Edit = $edit
             Create = Get-JavaMethod $edit '<init>' '(Landroid/content/Context;)V'
             Params = $params
@@ -1089,13 +1091,15 @@ function Open-AndroidEditor {
             Add = Get-JavaMethod (Get-JavaClass 'android/app/Activity') 'addContentView' '(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V'
             Parent = Get-JavaMethod $edit 'getParent' '()Landroid/view/ViewParent;'
             Remove = Get-JavaMethod (Get-JavaClass 'android/view/ViewGroup') 'removeView' '(Landroid/view/View;)V'
-            Focus = Get-JavaMethod $edit 'requestFocus' '()Z'
+            Focus = Get-JavaMethod (Get-JavaClass 'android/view/View') 'requestFocus' '()Z'
+            TouchFocus = Get-JavaMethod (Get-JavaClass 'android/view/View') 'setFocusableInTouchMode' '(Z)V'
             Alpha = Get-JavaMethod $edit 'setAlpha' '(F)V'
             Save = Get-JavaMethod $edit 'setSaveEnabled' '(Z)V'
             Input = Get-JavaMethod $edit 'setInputType' '(I)V'
             Options = Get-JavaMethod $edit 'setImeOptions' '(I)V'
             Set = Get-JavaMethod $edit 'setText' '(Ljava/lang/CharSequence;)V'
             Select = Get-JavaMethod $edit 'setSelection' '(I)V'
+            Replace = Get-JavaMethod (Get-JavaClass 'android/text/Editable') 'replace' '(IILjava/lang/CharSequence;)Landroid/text/Editable;'
             Text = Get-JavaMethod $edit 'getText' '()Landroid/text/Editable;'
             String = Get-JavaMethod (Get-JavaClass 'java/lang/Object') 'toString' '()Ljava/lang/String;'
             Connection = $connection
@@ -1146,7 +1150,17 @@ function Read-AndroidEditor {
         $composing = (Invoke-JavaCall $j.CallStaticIntMethodA $k.Connection $k.Start @($buffer)) -ge 0
         $delete = !$text.StartsWith("`u{200b}",[StringComparison]::Ordinal)
         if (!$delete) { $text = $text.Substring(1) }
-        if (!$composing -and ($delete -or $text.Length)) { Reset-AndroidEditor }
+        if (!$composing -and ($delete -or $text.Length)) {
+            # Replacing the Editable via setText restarts the input connection.
+            # Remove only committed text in place so rapid commits stay queued.
+            $seed = New-JavaString "`u{200b}"
+            try {
+                $length = $text.Length + [int](!$delete)
+                Remove-JavaLocalRef (Invoke-JavaCall $j.CallObjectMethodA $buffer $k.Replace @(0,$length,$seed))
+                Invoke-JavaCall $j.CallVoidMethodA $k.View $k.Select @(1)
+            }
+            finally { Remove-JavaLocalRef $seed }
+        }
         @{ Text=$text; Composing=$composing; Delete=$delete }
     }
     finally { Remove-JavaLocalRef $value; Remove-JavaLocalRef $buffer }
@@ -1160,6 +1174,14 @@ function Close-AndroidEditor {
     try {
         $parent = Invoke-JavaCall $j.CallObjectMethodA $k.View $k.Parent
         if ($parent -ne [IntPtr]::Zero) { Invoke-JavaCall $j.CallVoidMethodA $parent $k.Remove @($k.View) }
+        # Removing the focused editor can leave InputMethodManager with no
+        # served view. Restore the original key-event target before the next tap.
+        $decor = Get-WindowDecor
+        try {
+            Invoke-JavaCall $j.CallVoidMethodA $decor $k.TouchFocus @($true)
+            [void](Invoke-JavaCall $j.CallBooleanMethodA $decor $k.Focus)
+        }
+        finally { Remove-JavaLocalRef $decor }
     }
     finally {
         Remove-JavaLocalRef $parent

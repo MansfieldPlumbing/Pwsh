@@ -201,6 +201,7 @@ Register-WindowDrawHandler {
     param($Canvas)
     $size = Get-CanvasSize $Canvas
     $inset = Get-SystemBarInsets -Keyboard
+    $global:KeyboardInset = $inset.Bottom
     $areaW = $size.Width - $inset.Left - $inset.Right; $areaH = $size.Height - $inset.Top - $inset.Bottom
     $bar = [float][Math]::Min($areaH / 5, [Math]::Min($size.Width,$size.Height) / 8)
     $gridTop = $inset.Top + $bar
@@ -420,6 +421,7 @@ function global:Invoke-ConsoleCommand {
 $global:ConsoleKeyboard = $false
 function global:Hide-WorkspaceKeyboard {
     Hide-SoftKeyboard
+    Start-LooperTimer -Name Insets -Milliseconds 350
     if ($global:EditorTab) {
         Stop-LooperTimer -Name Editor
         $global:EditorTab.Model.EditorSetComposition('')
@@ -435,7 +437,6 @@ function global:Show-WorkspaceKeyboard {
         try {
             Open-AndroidEditor
             $global:EditorTab = $tab
-            $global:EditorIdle = 0
             $global:Preedit = ''
             Start-LooperTimer -Name Editor -Milliseconds 40
         }
@@ -443,6 +444,22 @@ function global:Show-WorkspaceKeyboard {
     }
     Show-SoftKeyboard
     $global:ConsoleKeyboard = $true
+    $global:KeyboardGrace = 5
+    Start-LooperTimer -Name Insets -Milliseconds 160
+}
+# The served view can change insets without resizing the native surface.
+Register-LooperTimer -Name Insets -OnElapsed {
+    $bottom = (Get-SystemBarInsets -Keyboard).Bottom
+    if ($bottom -ne $global:KeyboardInset) { Request-WindowDraw }
+    if (!$global:ConsoleKeyboard) { return }
+    if ($bottom -gt (Get-SystemBarInsets).Bottom) { $global:KeyboardGrace = 0 }
+    elseif ($global:KeyboardGrace -gt 0) { $global:KeyboardGrace-- }
+    else {
+        if ($global:EditorTab) { Hide-WorkspaceKeyboard }
+        $global:ConsoleKeyboard = $false
+        return
+    }
+    Start-LooperTimer -Name Insets -Milliseconds 250
 }
 Register-LooperTimer -Name Editor -OnElapsed {
     $tab = $global:EditorTab
@@ -474,10 +491,7 @@ Register-LooperTimer -Name Editor -OnElapsed {
             }
         }
         if ($changed) { Request-WindowDraw }
-        if ((Get-SystemBarInsets -Keyboard).Bottom -le (Get-SystemBarInsets).Bottom) { $global:EditorIdle++ }
-        else { $global:EditorIdle = 0 }
-        if ($global:EditorIdle -gt 30) { Hide-WorkspaceKeyboard }
-        else { Start-LooperTimer -Name Editor -Milliseconds 40 }
+        Start-LooperTimer -Name Editor -Milliseconds 40
     }
     catch { Hide-WorkspaceKeyboard; Write-AndroidLog 'IME input failed' }
 }

@@ -6,6 +6,31 @@ $source = Join-Path $PSScriptRoot '../scripts/console/Start-Console.ps1'
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref]$errors)
 if ($errors) { throw $errors[0] }
+# Exercise lazy keyboard initialization under AndroidCanvas strict mode.
+# Bind only the keyboard functions so this test needs no Android libraries.
+& {
+    Set-StrictMode -Version 3.0
+    $android = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot '../modules/AndroidCanvas.psm1'),[ref]$null,[ref]$errors)
+    if ($errors) { throw $errors[0] }
+    foreach ($statement in $android.EndBlock.Statements) {
+        if ($statement.Extent.Text -match '^(\$script:EditorIds = |function (Close-AndroidEditor|Read-AndroidEditor|Show-SoftKeyboard) )') {
+            . ([scriptblock]::Create($statement.Extent.Text))
+        }
+    }
+    function Get-WindowDecor { [IntPtr]11 }
+    function Get-AndroidService { [IntPtr]12 }
+    function Remove-JavaLocalRef {}
+    function Invoke-JavaCall($Function,$Target,$Method,$Arguments) {
+        if ($Arguments[0] -ne [IntPtr]11) { throw 'Default target changed' }
+        return $true
+    }
+    $script:Jni = @{ CallBooleanMethodA = 1 }
+    $script:ClipIds = @{ ShowSoftInput = 2 }
+    Close-AndroidEditor
+    if (Read-AndroidEditor) { throw 'Inactive editor produced input' }
+    Show-SoftKeyboard
+}
 $callbacks = @{}
 function Register-LooperTimer($Name,$OnElapsed) { $callbacks[[string]$Name] = $OnElapsed }
 function Register-InputHandler($Handle,$AfterInput) { $callbacks.Input = $Handle }
