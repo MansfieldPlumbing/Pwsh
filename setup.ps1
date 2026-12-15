@@ -67,6 +67,7 @@ param(
     # Explicit PSC source for the ConsoleHost workspace and APK archive.
     [string] $PscPath = '',
     [switch] $SettingsFirst,
+    [string] $PixelAppPath = '',
 
     [string[]] $NativeExecutable = @(),
     [string[]] $NativeExecutableSha256 = @(),
@@ -131,6 +132,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'architecture'                          { $Architecture = & $value }
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
+        'pixelapppath'                          { $PixelAppPath = & $value }
         'settingsfirst'                         { $SettingsFirst = $true }
         'pscpath'                               { $PscPath = & $value }
         'nativeexecutable'                      { $NativeExecutable = & $value }
@@ -146,6 +148,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
     }
 }
 
+if ($PixelAppPath) { $SettingsFirst = $true }
 if ($SettingsFirst -and (!$PscPath -or $Startup -cne 'ConsoleHost' -or $Architecture -cne 'arm64')) {
     throw '-SettingsFirst requires ARM64 ConsoleHost with -PscPath.'
 }
@@ -223,6 +226,7 @@ OPTIONS
                               8  Assemble the unsigned APK archive
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
+  -PixelAppPath <path>      Compile a trusted PixelApp script and launch it before Settings.
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
   -PscPath <path>           Compile the ConsoleHost workspace with PSC and
                             use the same compiler for APK assembly.
@@ -2152,7 +2156,7 @@ function Add-JniCallBody {
 function Add-SettingsEntry {
     # Bind PSC's typed controller to the same header-derived calli stubs
     # used by the owned peer. All callbacks run on the activity thread.
-    param($Owner,[type] $Panel,$Run,$LogWrite)
+    param($Owner,[type] $Panel,$Run,$LogWrite,[type] $PixelType)
     $op = [Reflection.Emit.OpCodes]
     $public = [Reflection.MethodAttributes]'Public,Static,HideBySig'
     $ptr = [IntPtr]
@@ -2192,13 +2196,40 @@ function Add-SettingsEntry {
         $il.Emit($op::Newobj,$type.GetConstructor([type[]]@([object],$ptr)))
         $il.Emit($op::Stfld,$field)
     }
-    foreach ($slot in 5,7,10,11,12) {
-        $parameters = if ($slot -eq 5) { @($ptr) } else { @($ptr,$ptr) }
+    if ($PixelType) {
+        # Direct CLI bindings to the PSC app. Only the presenter knows
+        # Android. The app has no dependency on the workspace assembly.
+        $field = $Panel.GetField('App')
+        $sessionType = $field.FieldType
+        $session = $il.DeclareLocal($sessionType)
+        $app = $il.DeclareLocal($PixelType)
+        $il.Emit($op::Newobj,$PixelType.GetConstructor([type[]]@()))
+        $il.Emit($op::Stloc,$app)
+        $il.Emit($op::Newobj,$sessionType.GetConstructor([type[]]@()))
+        $il.Emit($op::Stloc,$session)
+        foreach ($name in 'Labels','Input','Frame','Pointer','Key') {
+            $binding = $sessionType.GetField($name)
+            $invoke = $binding.FieldType.GetMethod('Invoke')
+            $types = [type[]]@(foreach ($parameter in $invoke.GetParameters()) { $parameter.ParameterType })
+            $target = $PixelType.GetMethod($name,$types)
+            if (!$target -or $target.IsStatic -or $target.ReturnType -ne $invoke.ReturnType) { throw "Invalid PixelApp.$name signature." }
+            $il.Emit($op::Ldloc,$session)
+            $il.Emit($op::Ldloc,$app)
+            $il.Emit($op::Ldftn,$target)
+            $il.Emit($op::Newobj,$binding.FieldType.GetConstructor([type[]]@([object],$ptr)))
+            $il.Emit($op::Stfld,$binding)
+        }
+        $il.Emit($op::Ldloc,$instance)
+        $il.Emit($op::Ldloc,$session)
+        $il.Emit($op::Stfld,$field)
+    }
+    foreach ($slot in 1,3,5,7,10,11,12) {
+        $parameters = if ($slot -in 1,3,5) { @($ptr) } else { @($ptr,$ptr) }
         $receiver = $Owner.DefineMethod("SettingsEvent$slot",$public,[void],[type[]]$parameters)
         $receiver.SetCustomAttribute($attribute)
         $body = $receiver.GetILGenerator()
         $body.Emit($op::Ldarg_0)
-        if ($slot -eq 5) { $body.Emit($op::Ldc_I4_0); $body.Emit($op::Conv_I) }
+        if ($slot -in 1,3,5) { $body.Emit($op::Ldc_I4_0); $body.Emit($op::Conv_I) }
         else { $body.Emit($op::Ldarg_1) }
         $body.Emit($op::Ldc_I4,[int]$slot)
         $body.Emit($op::Call,$Panel.GetMethod('Event'))
@@ -2314,6 +2345,26 @@ function Add-NativePeerMethods {
         $il.Emit([Reflection.Emit.OpCodes]::Call,$Panel.GetMethod('Click'))
         $il.Emit([Reflection.Emit.OpCodes]::Ret)
         $callbacks += @{ JavaName='onClick'; Descriptor='(Landroid/view/View;)V'; Receiver=$receiver }
+        if ($PixelAppPath) {
+            foreach ($spec in @(
+                @{ Name='run'; Handler='Tick'; Descriptor='()V' },
+                @{ Name='onTouch'; Handler='Touch'; Descriptor='(Landroid/view/View;Landroid/view/MotionEvent;)Z' },
+                @{ Name='onKey'; Handler='KeyEvent'; Descriptor='(Landroid/view/View;ILandroid/view/KeyEvent;)Z' }
+            )) {
+                $target = $Panel.GetMethod($spec.Handler)
+                $types = [type[]]$target.GetParameters().ParameterType
+                $receiver = $Owner.DefineMethod(('Pixel'+$spec.Handler),$publicStatic,$target.ReturnType,$types)
+                $receiver.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
+                    $attribute.GetConstructor([type[]]@()), [object[]]@(),
+                    [Reflection.FieldInfo[]]@($attribute.GetField('CallConvs')),
+                    [object[]]@(,[type[]]@([Runtime.CompilerServices.CallConvCdecl]))))
+                $il = $receiver.GetILGenerator()
+                for ($i=0;$i -lt $types.Length;$i++) { $il.Emit([Reflection.Emit.OpCodes]::Ldarg,[int16]$i) }
+                $il.Emit([Reflection.Emit.OpCodes]::Call,$target)
+                $il.Emit([Reflection.Emit.OpCodes]::Ret)
+                $callbacks += @{ JavaName=$spec.Name; Descriptor=$spec.Descriptor; Receiver=$receiver }
+            }
+        }
     }
     $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]@([IntPtr]))
     $il = $bind.GetILGenerator()
@@ -2858,10 +2909,28 @@ function New-PscGeometryLibrary {
     return ,$bytes
 }
 
+function New-PscPixelImage {
+    param([string] $Compiler,[string] $Directory,[string] $Source)
+    $api = & $Compiler -Mode Api -ErrorAction Stop
+    $document = $api.OpenDocument($Source)
+    $entry = @($document.Query('Declaration','PixelApp','',256) | Where-Object {
+        $_.Target -is [Management.Automation.Language.TypeDefinitionAst] -and $_.Target.IsClass
+    })
+    if ($entry.Count -ne 1) { throw 'Expected one PixelApp class.' }
+    $scope = $entry[0].Target.Parent.Parent
+    $names = [string[]]@(foreach ($statement in $scope.EndBlock.Statements) {
+        if ($statement -is [Management.Automation.Language.TypeDefinitionAst]) { $statement.Name }
+    })
+    $image = New-PscDeclarationImage $Compiler $Directory 'Pwsh.PixelApp' $scope $names
+    $type = $image.Assembly.GetType('PixelApp',$true)
+    if (!$type.GetConstructor([type[]]@())) { throw 'Expected a public, parameterless PixelApp constructor.' }
+    return $image
+}
+
 function New-PscWorkspaceImages {
     param([string] $Compiler, [string] $Directory)
     $classes = @('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs')
-    if ($SettingsFirst) { $classes += 'AndroidSettings' }
+    if ($SettingsFirst) { $classes += 'PixelSession','AndroidSettings' }
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
         (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
@@ -2879,7 +2948,7 @@ function New-PscWorkspaceImages {
 }
 
 function New-ManagedHostAssemblyBytes {
-    param([type] $WorkspaceType)
+    param([type] $WorkspaceType,[type] $PixelType)
     # Dev.MansfieldPlumbing.Pwsh: the managed entries the emitted native host
     # reaches through coreclr_create_delegate. It references SMA and CoreLib
     # only; no Android binding assembly is loaded or referenced.
@@ -3279,8 +3348,8 @@ function New-ManagedHostAssemblyBytes {
         $start = $run
         $peerMark = 'PEERS REGISTERED 2'
         if ($panel) {
-            $start = Add-SettingsEntry $nativeHostType $panel $run $logWrite
-            $peerMark = 'PEERS REGISTERED 3'
+            $start = Add-SettingsEntry $nativeHostType $panel $run $logWrite $PixelType
+            $peerMark = if ($PixelType) { 'PEERS REGISTERED 6' } else { 'PEERS REGISTERED 3' }
         }
         [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
             ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @($initial) @(
@@ -3313,10 +3382,17 @@ function New-ManagedHostAssemblyBytes {
 function Add-GeneratedAssemblyCandidates {
     $generated = [ordered]@{}
     $workspaceType = $null
+    $pixelType = $null
     if ($PscPath -and $Startup -eq 'ConsoleHost') {
         $workspace = New-PscWorkspaceImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
         $workspaceType = $workspace.Type
+        if ($PixelAppPath) {
+            $appImage = New-PscPixelImage (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+                ([IO.Path]::GetDirectoryName($script:ApkPath)) (Resolve-Path -LiteralPath $PixelAppPath).ProviderPath
+            $pixelType = $appImage.Assembly.GetType('PixelApp',$true)
+            $generated['Pwsh.PixelApp.dll'] = $appImage.Bytes
+        }
         if ($Architecture -eq 'arm64') {
             $script:BuildContext.Geometry = New-PscGeometryLibrary (Resolve-Path -LiteralPath $PscPath).ProviderPath `
                 ([IO.Path]::GetDirectoryName($script:ApkPath)) $workspace.Workspace
@@ -3327,7 +3403,7 @@ function Add-GeneratedAssemblyCandidates {
             -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath)) -Slots $script:JniFunctionTable
     }
-    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType
+    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType -PixelType $pixelType
     foreach ($item in $generated.GetEnumerator()) {
         $script:BuildContext.PayloadCandidates.Add([pscustomobject]@{
             Name = $item.Key
@@ -3350,6 +3426,7 @@ function Invoke-SelectionStep {
     }
     $manifest = @(Get-MinimalAssemblyManifest)
     if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll' }
+    if ($PixelAppPath) { $manifest += 'Pwsh.PixelApp.dll' }
     Add-GeneratedAssemblyCandidates
 
     $selected = [ordered]@{}
@@ -7022,6 +7099,15 @@ function New-JavaPeerDex {
         $click = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
         $protos += $click
         $methods += @{ Class = $ClassDescriptor; Name = 'onClick'; Proto = $click }
+        if ($PixelAppPath) {
+            $interfaces += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;'
+            $touch = @{ Shorty = 'ZLL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'Landroid/view/MotionEvent;') }
+            $key = @{ Shorty = 'ZLIL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'I', 'Landroid/view/KeyEvent;') }
+            $protos += $touch,$key
+            $methods += @{ Class = $ClassDescriptor; Name = 'run'; Proto = $voidProto },
+                @{ Class = $ClassDescriptor; Name = 'onTouch'; Proto = $touch },
+                @{ Class = $ClassDescriptor; Name = 'onKey'; Proto = $key }
+        }
     }
     $typeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($interface in $interfaces) { [void]$typeSet.Add($interface) }
@@ -7120,6 +7206,7 @@ function New-JavaPeerDex {
         AccessFlags = @{
             '<clinit>' = 0x10008; '<init>' = 0x10001
             'n_onActivityResult' = 0x0102; 'n_onRequestPermissionsResult' = 0x0102
+            'run' = 0x0101; 'onTouch' = 0x0101; 'onKey' = 0x0101
             'onClick' = 0x0101; 'onActivityResult' = 0x0004; 'onRequestPermissionsResult' = 0x0001
         }
     }
@@ -7394,14 +7481,16 @@ function Test-JavaPeerDex {
         [BitConverter]::ToUInt32($Dex, $classOffset + 12) -eq 0 -ne (!$SettingsFirst)) { throw 'Incorrect owned NativeActivity class shape.' }
     if ($SettingsFirst) {
         $offset = [int][BitConverter]::ToUInt32($Dex,$classOffset+12)
-        if ([BitConverter]::ToUInt32($Dex,$offset) -ne 1 -or
-            $types[[BitConverter]::ToUInt16($Dex,$offset+4)] -cne 'Landroid/view/View$OnClickListener;') {
-            throw 'Settings peer must implement OnClickListener.'
+        $expected = @('Landroid/view/View$OnClickListener;')
+        if ($PixelAppPath) { $expected += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;' }
+        if ([BitConverter]::ToUInt32($Dex,$offset) -ne $expected.Count) { throw 'Peer interface count' }
+        for ($i=0;$i -lt $expected.Count;$i++) {
+            if ($types[[BitConverter]::ToUInt16($Dex,$offset+4+2*$i)] -cne $expected[$i]) { throw 'Peer interface mismatch' }
         }
     }
     $cursor = [int][BitConverter]::ToUInt32($Dex, $classOffset + 24)
     $counts = @(for ($index = 0; $index -lt 4; $index++) { & $readUleb ([ref]$cursor) })
-    $shape = if ($SettingsFirst) { '0,0,4,3' } else { '0,0,4,2' }
+    $shape = if ($PixelAppPath) { '0,0,4,6' } elseif ($SettingsFirst) { '0,0,4,3' } else { '0,0,4,2' }
     if (($counts -join ',') -cne $shape) { throw "Expected owned peer fields and methods $shape." }
     $methodOffset = [int][BitConverter]::ToUInt32($Dex, 92)
     $readMethods = [ordered]@{}
@@ -7420,6 +7509,11 @@ function Test-JavaPeerDex {
     }
     foreach ($name in @('<init>', '<clinit>', 'onActivityResult', 'n_onActivityResult', 'onRequestPermissionsResult', 'n_onRequestPermissionsResult')) {
         if (-not $readMethods.Contains($name)) { throw "The owned peer lacks $name." }
+    }
+    if ($PixelAppPath) {
+        foreach ($name in 'run','onTouch','onKey') {
+            if (!$readMethods.Contains($name) -or $readMethods[$name].Flags -ne 0x101) { throw "Pixel peer lacks $name." }
+        }
     }
     if ($SettingsFirst -and (!$readMethods.Contains('onClick') -or $readMethods.onClick.Flags -ne 0x101)) {
         throw 'Settings peer lacks native onClick.'
@@ -9584,7 +9678,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst)
+              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst, $PixelAppPath)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -9597,6 +9691,7 @@ function Start-PipelineWorker {
                 OutputDirectory = $OutputDirectory
                 SigningKeyPath  = $SigningKeyPath
                 PscPath         = $PscPath
+                PixelAppPath    = $PixelAppPath
                 SettingsFirst   = [bool]$SettingsFirst
                 NativeExecutable = $NativeExecutable
                 NativeExecutableSha256 = $NativeExecutableSha256
@@ -9641,6 +9736,7 @@ function Start-PipelineWorker {
         OutputDirectory = $OutputDirectory
         SigningKeyPath  = $SigningKeyPath
         PscPath         = $PscPath
+        PixelAppPath    = $PixelAppPath
         SettingsFirst   = [bool]$SettingsFirst
         NativeExecutable = $NativeExecutable
         NativeExecutableSha256 = $NativeExecutableSha256

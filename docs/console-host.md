@@ -166,6 +166,49 @@ across successive submissions. Verify that a second runspace has isolated
 session state and that neither independent session loads SMA. Record gaps
 explicitly. Settings-first currently starts SMA when PowerShell is requested.
 
+## PSC graphical applications on ARM64
+
+Use PowerShell 7.7 with the usual signed ConsoleHost build and add
+`-PscPath C:/dev/psc/PSC.ps1 -PixelAppPath ./scripts/graphics/Cube.ps1`.
+The input is trusted build-time PowerShell source. The builder selects
+declarations, compiles them deterministically, and places Pwsh.PixelApp.dll
+in the assembly store. It does not execute a script to obtain a frame.
+The application and the workspace each reference only CoreLib. The managed
+activity host binds CLI methods once with typed delegates. Android runs
+the resulting IL on CoreCLR. The host still includes the PowerShell provider.
+
+A public PixelApp class supplies a parameterless constructor and these methods.
+
+| Member | Meaning |
+| --- | --- |
+| `[string[]] Labels()` | Title followed by short action labels |
+| `[void] Input([int] $Command)` | One-based action number |
+| `[void] Pointer([int] $Phase,[int] $Id,[double] $X,[double] $Y,[long] $TimeMs)` | Android masked action, stable pointer ID, logical pixel position and device event time |
+| `[bool] Key([int] $Code,[int] $Action,[int] $Meta)` | Receive a key and return whether it was consumed |
+| `[bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds)` | Fill the borrowed row-major ARGB buffer and request another frame only if needed |
+
+The application owns state across presentation changes. PixelSession owns
+the buffer. The Android presenter holds a bitmap, one integer array and the
+image view until it detaches. It uses the activity thread, one pending
+postOnAnimation callback, and a short pin for pixel transfer. No worker,
+runspace, network access or external assets are required by the sample.
+The same state survives Workspace and re-entry within the activity. Starting
+PowerShell hands the activity to the existing console. Process restoration
+and returning from the console to this application are separate work.
+
+Cube studio adapts Rubiks.ps1 from the owner's porting specimens. It retains
+the vector and matrix types, cubies, face geometry, depth sorting, lighting
+and snapped turns. Drag on a visible face to turn a slice, drag outside
+to orbit, or use T, R, F, Space and Backspace. It is a scoped study of the
+original. Shuffle and free-angle drag previews remain outside this sample.
+
+The first OnePlus test APK (SHA-256
+`0593E9507171E5BB6A0B3CFC5F5B73BD6BAF7F2DEA8B0C302BC60F8EE7F676EE`)
+reported SMA absent before and after a swipe and an R key press. The
+last frame before Workspace was 84. The same state was visible at frame
+85 after reopening. The activity also resumed during Spin. On the host
+Test-PscWorkspace runs Test-PscPixels against the packaged assemblies.
+
 ## Names
 
 A program that implements `PSHost` and runs an interactive console is a

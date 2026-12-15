@@ -11,7 +11,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($setup,[ref]$null,[ref
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
+        $statement.Name -in 'New-PscPixelImage','New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -50,6 +50,11 @@ try {
     [IO.File]::WriteAllBytes($path,$image.Workspace)
     & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscSettings.ps1" -AssemblyPath $path
     if ($LASTEXITCODE) { throw 'Settings startup test failed' }
+    $app = New-PscPixelImage $PscPath $stage.FullName (Join-Path $script:RepositoryRoot 'scripts/graphics/Cube.ps1')
+    $appPath = Join-Path $stage.FullName 'Pwsh.PixelApp.dll'
+    [IO.File]::WriteAllBytes($appPath,$app.Bytes)
+    & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscPixels.ps1" -WorkspacePath $path -AppPath $appPath
+    if ($LASTEXITCODE) { throw 'Compiled pixel application failed' }
     $geometry = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
     $repeat = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
     if (![Linq.Enumerable]::SequenceEqual[byte]($geometry,$repeat)) { throw 'Non-deterministic ARM64 library' }

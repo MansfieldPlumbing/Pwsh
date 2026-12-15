@@ -225,6 +225,50 @@ class ConsoleTabs : TabStrip {
     }
 }
 
+# One application instance can outlive many presenters. These delegates bind
+# the exact PSC-emitted methods once. No event requires a name lookup in SMA.
+class PixelSession {
+    [Action[int,int,double,double,long]] $Pointer
+    [Func[int,int,int,bool]] $Key
+    [Func[string[]]] $Labels
+    [Action[int]] $Input
+    [Func[int[],int,int,double,bool]] $Frame
+    [int[]] $Pixels
+    [int] $Width
+    [int] $Height
+    [long] $Last
+    [bool] $Running
+    [int] $Count
+
+    [void] Attach([int] $W,[int] $H) {
+        if ($W -le 0 -or $H -le 0 -or $W -gt 2048 -or $H -gt 2048) { throw 'Invalid surface' }
+        $this.Width = $W
+        $this.Height = $H
+        $this.Pixels = [int[]]::new($W*$H)
+        $this.Last = 0
+        $this.Running = $true
+    }
+
+    [bool] Draw([long] $Now) {
+        if (!$this.Running -or $null -eq $this.Pixels) { return $false }
+        $seconds = 0.0
+        if ($this.Last -gt 0) {
+            $seconds = [Math]::Clamp(($Now-$this.Last)/[double][Diagnostics.Stopwatch]::Frequency,0.0,0.1)
+        }
+        $this.Last = $Now
+        $more = $this.Frame.Invoke($this.Pixels,$this.Width,$this.Height,$seconds)
+        if (!$more) { $this.Last = 0 }
+        $this.Count++
+        return $more
+    }
+
+    [void] Detach() {
+        $this.Running = $false
+        $this.Last = 0
+        $this.Pixels = $null
+    }
+}
+
 # Compiled entry for the optional Settings-first launch. The owning activity
 # supplies typed calls to the platform JNI table. Only Dialog is a global ref.
 class AndroidSettings {
@@ -269,7 +313,10 @@ class AndroidSettings {
         $this.Workspace = [ConsoleTabs]$Initial
         [AndroidSettings]::Current = $this
         if ($this.PushLocalFrame.Invoke($this.Env,320) -lt 0) { $this.Check('PushLocalFrame'); throw 'Local frame unavailable' }
-        try { $this.Show() }
+        try {
+            if ($null -ne $this.App) { $this.PresentApp() }
+            else { $this.Show() }
+        }
         finally { [void]$this.PopLocalFrame.Invoke($this.Env,[IntPtr]::Zero) }
     }
 
@@ -277,7 +324,12 @@ class AndroidSettings {
         $panel = [AndroidSettings]::Current
         if ($null -eq $panel -or $panel.Activity -ne $Owner) { return }
         try {
-            if ($Slot -eq 7) { $panel.Window = $Value }
+            if ($Slot -eq 3 -and $panel.Image -ne [IntPtr]::Zero) { $panel.Pause() }
+            elseif ($Slot -eq 1 -and $panel.Image -ne [IntPtr]::Zero) {
+                $panel.App.Running = $true
+                $panel.RequestFrame()
+            }
+            elseif ($Slot -eq 7) { $panel.Window = $Value }
             elseif ($Slot -eq 10) { $panel.Window = [IntPtr]::Zero }
             elseif ($Slot -eq 11) { $panel.Queue = $Value }
             elseif ($Slot -eq 12) { $panel.Queue = [IntPtr]::Zero }
@@ -300,7 +352,16 @@ class AndroidSettings {
             $id = $panel.Lookup($cl,'getId','()I')
             $command = $panel.CallIntMethodA.Invoke($ThreadEnv,$View,$id,[IntPtr]::Zero)
             $panel.Check('getId')
-            if ($command -eq 8) {
+            if ($command -ge 101 -and $panel.Image -ne [IntPtr]::Zero) {
+                $panel.App.Input.Invoke($command-100)
+                $panel.RequestFrame()
+            }
+            elseif ($command -eq 20 -or $command -eq 21) {
+                $panel.Dismiss()
+                if ($command -eq 20) { $panel.PresentApp() }
+                else { $panel.Show() }
+            }
+            elseif ($command -eq 8) {
                 $panel.Report('WORKSPACE requested PowerShell')
                 $panel.Dismiss()
                 $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($panel.Activity)
@@ -324,6 +385,272 @@ class AndroidSettings {
 
     [Func[IntPtr,IntPtr,IntPtr,byte]] $IsSameObject
 
+    [PixelSession] $App
+    [IntPtr] $Image
+    [IntPtr] $Bitmap
+    [IntPtr] $Colors
+    [IntPtr] $UpdatePixels
+    [IntPtr] $Redraw
+    [IntPtr] $Schedule
+    [IntPtr] $Cancel
+    [IntPtr] $FrameArgs
+    [bool] $Queued
+    [Func[IntPtr,int,IntPtr]] $NewIntArray
+    [Action[IntPtr,IntPtr,int,int,IntPtr]] $SetIntArrayRegion
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $GetStaticMethodID
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $GetStaticFieldID
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr]] $GetStaticObjectField
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $CallStaticObjectMethodA
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,byte]] $CallBooleanMethodA
+
+    [IntPtr] PlatformClass([string] $Name) {
+        $p = [Runtime.InteropServices.Marshal]::StringToCoTaskMemUTF8($Name)
+        try {
+            $cl = $this.FindClass.Invoke($this.Env,$p)
+            $this.Check($Name)
+            return $cl
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeCoTaskMem($p) }
+    }
+
+    [IntPtr] Keep([IntPtr] $Local) {
+        if ($Local -eq [IntPtr]::Zero) { throw 'Missing graphic resource' }
+        $ref = $this.NewGlobalRef.Invoke($this.Env,$Local)
+        $this.Check('NewGlobalRef')
+        if ($ref -eq [IntPtr]::Zero) { throw 'Missing graphic reference' }
+        return $ref
+    }
+
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,float]] $CallFloatMethodA
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,long]] $CallLongMethodA
+    [IntPtr] $ActionId
+    [IntPtr] $IndexId
+    [IntPtr] $CountId
+    [IntPtr] $PointerId
+    [IntPtr] $XId
+    [IntPtr] $YId
+    [IntPtr] $TimeId
+    [IntPtr] $WidthId
+    [IntPtr] $HeightId
+    [IntPtr] $KeyAction
+    [IntPtr] $MetaState
+
+    [void] ConnectInput([IntPtr] $ImageClass) {
+        $motion = $this.PlatformClass('android/view/MotionEvent')
+        $this.ActionId = $this.Lookup($motion,'getActionMasked','()I')
+        $this.IndexId = $this.Lookup($motion,'getActionIndex','()I')
+        $this.CountId = $this.Lookup($motion,'getPointerCount','()I')
+        $this.PointerId = $this.Lookup($motion,'getPointerId','(I)I')
+        $this.XId = $this.Lookup($motion,'getX','(I)F')
+        $this.YId = $this.Lookup($motion,'getY','(I)F')
+        $this.TimeId = $this.Lookup($motion,'getEventTime','()J')
+        $this.WidthId = $this.Lookup($ImageClass,'getWidth','()I')
+        $this.HeightId = $this.Lookup($ImageClass,'getHeight','()I')
+        $keyClass = $this.PlatformClass('android/view/KeyEvent')
+        $this.KeyAction = $this.Lookup($keyClass,'getAction','()I')
+        $this.MetaState = $this.Lookup($keyClass,'getMetaState','()I')
+        $this.Set($this.Image,'setOnTouchListener','(Landroid/view/View$OnTouchListener;)V',$this.Peer)
+        $this.Set($this.Image,'setOnKeyListener','(Landroid/view/View$OnKeyListener;)V',$this.Peer)
+        $this.Set($this.Image,'setFocusableInTouchMode','(Z)V',[IntPtr]::new(1))
+        $focus = $this.Lookup($ImageClass,'requestFocus','()Z')
+        [void]$this.CallBooleanMethodA.Invoke($this.Env,$this.Image,$focus,[IntPtr]::Zero)
+        $this.Check('requestFocus')
+    }
+
+    [bool] Accept([IntPtr] $Sender,[IntPtr] $View) {
+        return $this.Image -ne [IntPtr]::Zero -and $this.App.Running -and
+            $this.IsSameObject.Invoke($this.Env,$Sender,$this.Peer) -ne 0 -and
+            $this.IsSameObject.Invoke($this.Env,$View,$this.Image) -ne 0
+    }
+
+    static [byte] KeyEvent([IntPtr] $ThreadEnv,[IntPtr] $Sender,[IntPtr] $View,[int] $Code,[IntPtr] $EventRef) {
+        $panel = [AndroidSettings]::Current
+        if ($null -eq $panel -or $panel.Env -ne $ThreadEnv) { return 0 }
+        try {
+            if (!$panel.Accept($Sender,$View)) { return 0 }
+            $action = $panel.ReadInt($EventRef,$panel.KeyAction)
+            $meta = $panel.ReadInt($EventRef,$panel.MetaState)
+            if (!$panel.App.Key.Invoke($Code,$action,$meta)) { return 0 }
+            $panel.RequestFrame()
+            return 1
+        }
+        catch { $panel.Log.Invoke('Pixel key failed ' + $_.Exception.Message); return 0 }
+    }
+
+    [int] ReadInt([IntPtr] $Receiver,[IntPtr] $Method) {
+        $result = $this.CallIntMethodA.Invoke($this.Env,$Receiver,$Method,[IntPtr]::Zero)
+        $this.Check('input')
+        return $result
+    }
+
+    static [byte] Touch([IntPtr] $ThreadEnv,[IntPtr] $Sender,[IntPtr] $View,[IntPtr] $EventRef) {
+        $panel = [AndroidSettings]::Current
+        if ($null -eq $panel -or $panel.Env -ne $ThreadEnv) { return 0 }
+        try {
+            if (!$panel.Accept($Sender,$View)) { return 0 }
+            $action = $panel.ReadInt($EventRef,$panel.ActionId)
+            $index = $panel.ReadInt($EventRef,$panel.IndexId)
+            $count = $panel.ReadInt($EventRef,$panel.CountId)
+            $time = $panel.CallLongMethodA.Invoke($ThreadEnv,$EventRef,$panel.TimeId,[IntPtr]::Zero)
+            $panel.Check('getEventTime')
+            $vw = $panel.ReadInt($View,$panel.WidthId)
+            $vh = $panel.ReadInt($View,$panel.HeightId)
+            if ($vw -le 0 -or $vh -le 0) { return 0 }
+            $session = $panel.App
+            # Mirror ImageView FIT_CENTER. Each move contains all live pointers.
+            $scale = [Math]::Min([double]$vw/$session.Width,[double]$vh/$session.Height)
+            $left = ($vw-$session.Width*$scale)*0.5
+            $top = ($vh-$session.Height*$scale)*0.5
+            $arg = [IntPtr]::Add($panel.FrameArgs,64)
+            if ($action -eq 3) { $session.Pointer.Invoke(3,-1,0.0,0.0,$time) }
+            else {
+                for ($i=0;$i -lt $count;$i++) {
+                    if ($action -ne 2 -and $index -ne $i) { continue }
+                    [Runtime.InteropServices.Marshal]::WriteInt64($arg,[long]$i)
+                    $id = $panel.CallIntMethodA.Invoke($ThreadEnv,$EventRef,$panel.PointerId,$arg)
+                    $panel.Check('getPointerId')
+                    $x = $panel.CallFloatMethodA.Invoke($ThreadEnv,$EventRef,$panel.XId,$arg)
+                    $panel.Check('getX')
+                    $y = $panel.CallFloatMethodA.Invoke($ThreadEnv,$EventRef,$panel.YId,$arg)
+                    $panel.Check('getY')
+                    $session.Pointer.Invoke($action,$id,($x-$left)/$scale,($y-$top)/$scale,$time)
+                }
+            }
+            $panel.RequestFrame()
+            return 1
+        }
+        catch { $panel.Log.Invoke('Pixel touch failed ' + $_.Exception.Message); return 0 }
+    }
+
+    [void] AttachImage([IntPtr] $Parent) {
+        $this.App.Attach(512,512)
+        $w = $this.App.Width
+        $h = $this.App.Height
+        $this.FrameArgs = [Runtime.InteropServices.Marshal]::AllocHGlobal(72)
+        $argsPtr = $this.FrameArgs
+        $this.Image = $this.Keep($this.Widget('android/widget/ImageView'))
+        $imageClass = $this.GetObjectClass.Invoke($this.Env,$this.Image)
+        $this.Check('ImageView')
+        $this.ConnectInput($imageClass)
+        $this.Schedule = $this.Lookup($imageClass,'postOnAnimation','(Ljava/lang/Runnable;)V')
+        $this.Cancel = $this.Lookup($imageClass,'removeCallbacks','(Ljava/lang/Runnable;)Z')
+        $this.Redraw = $this.Lookup($imageClass,'invalidate','()V')
+        $config = $this.PlatformClass('android/graphics/Bitmap$Config')
+        $field = $this.Member($config,'ARGB_8888','Landroid/graphics/Bitmap$Config;',2)
+        $argb = $this.GetStaticObjectField.Invoke($this.Env,$config,$field)
+        $this.Check('ARGB_8888')
+        $type = $this.PlatformClass('android/graphics/Bitmap')
+        $create = $this.Member($type,'createBitmap','(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;',1)
+        $this.UpdatePixels = $this.Lookup($type,'setPixels','([IIIIIII)V')
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,0,[long]$w)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,8,[long]$h)
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($argsPtr,16,$argb)
+        $local = $this.CallStaticObjectMethodA.Invoke($this.Env,$type,$create,$argsPtr)
+        $this.Check('createBitmap')
+        $this.Bitmap = $this.Keep($local)
+        $arrayRef = $this.NewIntArray.Invoke($this.Env,$w*$h)
+        $this.Check('NewIntArray')
+        $this.Colors = $this.Keep($arrayRef)
+        # A single stable jvalue block for setPixels and the Runnable.
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($argsPtr,0,$this.Colors)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,8,0L)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,16,[long]$w)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,24,0L)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,32,0L)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,40,[long]$w)
+        [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,48,[long]$h)
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($argsPtr,56,$this.Peer)
+        $this.Set($this.Image,'setAdjustViewBounds','(Z)V',[IntPtr]::new(1))
+        $this.Set($this.Image,'setImageBitmap','(Landroid/graphics/Bitmap;)V',$this.Bitmap)
+        $this.Set($Parent,'addView','(Landroid/view/View;)V',$this.Image)
+    }
+
+    [void] RequestFrame() {
+        if ($this.Queued -or !$this.App.Running -or $this.Image -eq [IntPtr]::Zero) { return }
+        $this.CallVoidMethodA.Invoke($this.Env,$this.Image,$this.Schedule,[IntPtr]::Add($this.FrameArgs,56))
+        $this.Check('postOnAnimation')
+        $this.Queued = $true
+    }
+
+    [void] Pause() {
+        $this.App.Running = $false
+        $this.App.Pointer.Invoke(3,-1,0.0,0.0,0L)
+        $this.App.Last = 0
+        if ($this.Queued) {
+            $this.Queued = $false
+            [void]$this.CallBooleanMethodA.Invoke($this.Env,$this.Image,$this.Cancel,[IntPtr]::Add($this.FrameArgs,56))
+            $this.Check('removeCallbacks')
+        }
+    }
+
+    [void] ReleaseImage() {
+        try { $this.Pause() }
+        finally {
+            if ($this.Colors -ne [IntPtr]::Zero) { $this.DeleteGlobalRef.Invoke($this.Env,$this.Colors) }
+            if ($this.Bitmap -ne [IntPtr]::Zero) { $this.DeleteGlobalRef.Invoke($this.Env,$this.Bitmap) }
+            if ($this.Image -ne [IntPtr]::Zero) { $this.DeleteGlobalRef.Invoke($this.Env,$this.Image) }
+            $this.Colors = [IntPtr]::Zero
+            $this.Bitmap = [IntPtr]::Zero
+            $this.Image = [IntPtr]::Zero
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($this.FrameArgs)
+            $this.FrameArgs = [IntPtr]::Zero
+            $this.App.Detach()
+        }
+    }
+
+    static [void] Tick([IntPtr] $ThreadEnv,[IntPtr] $Sender) {
+        $panel = [AndroidSettings]::Current
+        if ($null -eq $panel -or $panel.Env -ne $ThreadEnv -or !$panel.Queued) { return }
+        try {
+            if ($panel.IsSameObject.Invoke($ThreadEnv,$Sender,$panel.Peer) -eq 0) { return }
+            $panel.Queued = $false
+            $session = $panel.App
+            if (!$session.Running) { return }
+            $more = $session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
+            $pin = [Runtime.InteropServices.GCHandle]::Alloc($session.Pixels,[Runtime.InteropServices.GCHandleType]::Pinned)
+            try { $panel.SetIntArrayRegion.Invoke($ThreadEnv,$panel.Colors,0,$session.Pixels.Length,$pin.AddrOfPinnedObject()) }
+            finally { $pin.Free() }
+            $panel.Check('SetIntArrayRegion')
+            $panel.CallVoidMethodA.Invoke($ThreadEnv,$panel.Bitmap,$panel.UpdatePixels,$panel.FrameArgs)
+            $panel.Check('setPixels')
+            $panel.CallVoidMethodA.Invoke($ThreadEnv,$panel.Image,$panel.Redraw,[IntPtr]::Zero)
+            $panel.Check('invalidate')
+            if ($more) { $panel.RequestFrame() }
+            else { $panel.Report('PIXELS idle at frame ' + $session.Count.ToString()) }
+        }
+        catch { $panel.Log.Invoke('Pixel frame failed ' + $_.Exception.Message) }
+    }
+
+    [void] PresentApp() {
+        $labels = $this.App.Labels.Invoke()
+        $dialogRef = $this.Widget('android/app/Dialog')
+        $this.Set($dialogRef,'setCancelable','(Z)V',[IntPtr]::Zero)
+        $scroll = $this.Widget('android/widget/ScrollView')
+        $list = $this.Widget('android/widget/LinearLayout')
+        $this.Set($list,'setOrientation','(I)V',[IntPtr]::new(1))
+        $this.Heading($list,10,$labels[0],26.0)
+        $this.AttachImage($list)
+        $bar = [IntPtr]::Zero
+        for ($i=1;$i -lt $labels.Length;$i++) {
+            if (($i-1)%3 -eq 0) {
+                $bar = $this.Widget('android/widget/LinearLayout')
+                $this.Set($bar,'setGravity','(I)V',[IntPtr]::new(17))
+                $this.Pad($bar,0,[int]($this.LineHeight * 0.12))
+                $this.Set($list,'addView','(Landroid/view/View;)V',$bar)
+            }
+            $this.AddRow($bar,100+$i,$labels[$i],$false)
+        }
+        $this.AddRow($list,21,'Workspace',$false)
+        $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
+        $this.Set($dialogRef,'setContentView','(Landroid/view/View;)V',$scroll)
+        $this.Dialog = $this.Keep($dialogRef)
+        $this.Label($this.Dialog,'setTitle','Pwsh workspace')
+        $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
+        $this.Expand($dialogRef)
+        $this.RequestFrame()
+        $this.Report('PIXELS attached')
+    }
+
     [void] Check([string] $Step) {
         if ($this.ExceptionCheck.Invoke($this.Env) -ne 0) {
             $this.ExceptionClear.Invoke($this.Env)
@@ -332,11 +659,18 @@ class AndroidSettings {
     }
 
     [IntPtr] Lookup([IntPtr] $ClassRef, [string] $Name, [string] $Signature) {
+        return $this.Member($ClassRef,$Name,$Signature,0)
+    }
+
+    [IntPtr] Member([IntPtr] $ClassRef,[string] $Name,[string] $Signature,[int] $Kind) {
         $n = [Runtime.InteropServices.Marshal]::StringToCoTaskMemUTF8($Name)
         try {
             $s = [Runtime.InteropServices.Marshal]::StringToCoTaskMemUTF8($Signature)
             try {
-                $id = $this.GetMethodID.Invoke($this.Env,$ClassRef,$n,$s)
+                $resolver = $this.GetMethodID
+                if ($Kind -eq 1) { $resolver = $this.GetStaticMethodID }
+                if ($Kind -eq 2) { $resolver = $this.GetStaticFieldID }
+                $id = $resolver.Invoke($this.Env,$ClassRef,$n,$s)
                 $this.Check($Name)
                 return $id
             }
@@ -578,6 +912,10 @@ class AndroidSettings {
             if ($i -eq 2) { $this.Heading($list,14,$prefs.Sections[1],15.0) }
             $this.AddRow($list,$i,$prefs.Labels[$i],$prefs.Enabled($i))
         }
+        if ($null -ne $this.App) {
+            $titles = $this.App.Labels.Invoke()
+            $this.AddRow($list,20,$titles[0],$false)
+        }
         $this.AddRow($list,8,'Open PowerShell',$false)
         $this.AddRow($list,9,'Close',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
@@ -602,6 +940,7 @@ class AndroidSettings {
     }
 
     [void] Dismiss() {
+        if ($this.FrameArgs -ne [IntPtr]::Zero) { $this.ReleaseImage() }
         if ($this.Dialog -eq [IntPtr]::Zero) { return }
         try { $this.Set($this.Dialog,'dismiss','()V',[IntPtr]::Zero) }
         finally {
