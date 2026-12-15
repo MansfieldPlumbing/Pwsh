@@ -96,14 +96,29 @@ launch, I/O and cancellation against the signed APK used for the test.
 
 ### Codex noninteractive qualification
 
-The upstream ARM64 Linux musl release is a candidate for a later admission
-check. `codex exec` accepts input on stdin and sends progress to stderr.
-With `--json`, it emits JSON Lines on stdout. Once the executable is
-installed as `libpwsh-tool-codex.so`, run the following with an existing
-checkout from the device. The trailing `-` tells Codex to read the prompt
-from stdin. The launcher sends the text and closes stdin.
+Prepare the pinned standalone ARM64 musl release on the build PC. The
+preparation script verifies the release archive and the extracted executable
+before returning the build inputs. Keep the APK on the local qualification
+path.
 
 ```powershell
+$codex = ./tools/Get-CodexArm64Musl.ps1
+./setup.ps1 -Headless -Startup ConsoleHost -Step 9 -AcceptWritePlan -NativeExecutable $codex.Path -NativeExecutableSha256 $codex.Sha256
+```
+
+On the signed build on Android, first check startup through redirected I/O.
+
+```powershell
+Invoke-PwshNative codex -ArgumentList @('exec', '--help') -Stderr Information
+$LASTEXITCODE
+```
+
+For the live check, use an existing checkout and authentication staged by
+the operator in the app's private Codex home. The trailing `-` tells Codex
+to read the prompt from stdin. The launcher sends the text and closes stdin.
+
+```powershell
+$env:CODEX_HOME = [IO.Path]::Combine([AppContext]::BaseDirectory, '.codex')
 Invoke-PwshNative codex -ArgumentList @('exec', '--ephemeral', '--json', '--sandbox', 'read-only', '-C', $Checkout, '-') `
     -InputText 'Reply with PWSH_CODEX_STDIO_OK. Do not call tools.' -Stderr Information
 $LASTEXITCODE
@@ -115,8 +130,10 @@ intact across reads. The launcher reports an error if a single line exceeds
 its 8,388,608-character limit. Keep Codex's sandbox and
 approval configuration in effect, and qualify its helper binaries,
 working directory, DNS, TLS and authentication on Android before claiming
-it runs. [Noninteractive mode](https://developers.openai.com/codex/noninteractive)
-and [Codex release targets](https://github.com/openai/codex/releases).
+it runs. The standalone archive has no adjacent package helpers. A tool-free
+smoke result says nothing about the Linux command sandbox on Android.
+[Noninteractive mode](https://developers.openai.com/codex/noninteractive)
+and [pinned Codex release](https://github.com/openai/codex/releases/tag/rust-v0.177.4).
 
 ### Platform compatibility
 

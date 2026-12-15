@@ -3699,16 +3699,18 @@ function Write-ByteSpan {
     # unambiguous, so every array write in this script goes through here.
     param(
         [Parameter(Mandatory)][System.IO.BinaryWriter] $Writer,
-        [Parameter(Mandatory)][byte[]] $Bytes
+        [Parameter(Mandatory)][byte[]] $Bytes,
+        [int] $Offset = 0,
+        [int] $Count = $Bytes.Length - $Offset
     )
 
-    if ($Bytes.Length -eq 0) { return }
+    if ($Count -eq 0) { return }
     $before = $Writer.BaseStream.Position
-    $Writer.Write($Bytes, 0, $Bytes.Length)
+    $Writer.Write($Bytes, $Offset, $Count)
     $Writer.Flush()
     $written = $Writer.BaseStream.Position - $before
-    if ($written -ne $Bytes.Length) {
-        throw "A $($Bytes.Length)-byte write advanced the stream by $written bytes."
+    if ($written -ne $Count) {
+        throw "A $Count-byte write advanced the stream by $written bytes."
     }
 }
 
@@ -7127,16 +7129,24 @@ function Get-NativePayload {
     }
 }
 
-function Get-DeflatedBytes {
+function Get-ApkDeflatedEntry {
     param([Parameter(Mandatory)][byte[]] $Bytes)
 
+    # Reuse GZipStream's CRC-32 trailer and only write the raw DEFLATE to ZIP.
     $output = [System.IO.MemoryStream]::new()
-    $deflate = [System.IO.Compression.DeflateStream]::new($output, [System.IO.Compression.CompressionLevel]::Optimal, $true)
-    try { $deflate.Write($Bytes, 0, $Bytes.Length) }
-    finally { $deflate.Dispose() }
-    $result = $output.ToArray()
-    $output.Dispose()
-    return $result
+    try {
+        $gzip = [System.IO.Compression.GZipStream]::new($output, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+        try { $gzip.Write($Bytes, 0, $Bytes.Length) }
+        finally { $gzip.Dispose() }
+        $buffer = $output.GetBuffer()
+        $length = [int]$output.Length
+        if ($length -lt 18 -or [BitConverter]::ToUInt32($buffer, 0) -ne 0x00088b1f -or
+            [BitConverter]::ToUInt32($buffer, $length - 4) -ne $Bytes.Length) {
+            throw 'Unexpected gzip frame while encoding a ZIP entry.'
+        }
+        @{ Buffer = $buffer; Offset = 10; Length = $length - 18; Crc = [BitConverter]::ToUInt32($buffer, $length - 8) }
+    }
+    finally { $output.Dispose() }
 }
 
 function New-ApkArchive {
@@ -7160,9 +7170,11 @@ function New-ApkArchive {
         foreach ($entry in $Entries) {
             $nameBytes = [System.Text.Encoding]::UTF8.GetBytes([string]$entry.Name)
             $raw = [byte[]]$entry.Bytes
-            $crc = Get-Crc32 -Data $raw
             $stored = [bool]$entry.Stored
-            $payload = if ($stored) { $raw } else { Get-DeflatedBytes -Bytes $raw }
+            $payload = if ($stored) {
+                @{ Buffer = $raw; Offset = 0; Length = $raw.Length; Crc = (Get-Crc32 -Data $raw) }
+            }
+            else { Get-ApkDeflatedEntry -Bytes $raw }
             $method = [uint16]$(if ($stored) { 0 } else { 8 })
 
             $localOffset = [int]$output.Position
@@ -7193,7 +7205,7 @@ function New-ApkArchive {
             $writer.Write($method)
             $writer.Write($dosTime)
             $writer.Write($dosDate)
-            $writer.Write([uint32]$crc)
+            $writer.Write([uint32]$payload.Crc)
             $writer.Write([uint32]$payload.Length)
             $writer.Write([uint32]$raw.Length)
             $writer.Write([uint16]$nameBytes.Length)
@@ -7204,12 +7216,12 @@ function New-ApkArchive {
             if ($alignment -gt 1 -and (($output.Position % $alignment) -ne 0)) {
                 throw "Entry '$($entry.Name)' starts at $($output.Position), which is not a multiple of $alignment."
             }
-            Write-ByteSpan -Writer $writer -Bytes $payload
+            Write-ByteSpan -Writer $writer -Bytes $payload.Buffer -Offset $payload.Offset -Count $payload.Length
 
             $directory.Add([pscustomobject]@{
                 NameBytes      = $nameBytes
                 Method         = $method
-                Crc            = $crc
+                Crc            = $payload.Crc
                 CompressedSize = $payload.Length
                 Size           = $raw.Length
                 LocalOffset    = $localOffset
@@ -7272,19 +7284,33 @@ function Test-ApkArchive {
         if ($archive.Entries.Count -ne $Entries.Count) {
             throw "The archive holds $($archive.Entries.Count) entries; $($Entries.Count) were written."
         }
+        $actual = [byte[]]::new(65536)
+        $expectedChunk = [byte[]]::new($actual.Length)
         foreach ($entry in $Entries) {
             $found = $archive.GetEntry([string]$entry.Name)
             if ($null -eq $found) { throw "Entry '$($entry.Name)' is not readable in the archive." }
-            $actual = Read-ZipEntryBytes -Entry $found
             $expected = [byte[]]$entry.Bytes
-            if ($actual.Length -ne $expected.Length) {
-                throw "Entry '$($entry.Name)' read back as $($actual.Length) bytes instead of $($expected.Length)."
+            if ($found.Length -ne $expected.Length) {
+                throw "Entry '$($entry.Name)' declares $($found.Length) bytes instead of $($expected.Length)."
             }
-            if (-not [System.Linq.Enumerable]::SequenceEqual($actual, $expected)) {
-                for ($i = 0; $i -lt $expected.Length; $i++) {
-                    if ($actual[$i] -ne $expected[$i]) { throw "Entry '$($entry.Name)' differs at byte $i." }
+            $data = $found.Open()
+            try {
+                for ($offset = 0; $offset -lt $expected.Length; $offset += $actual.Length) {
+                    $count = [Math]::Min($actual.Length, $expected.Length - $offset)
+                    $data.ReadExactly($actual, 0, $count)
+                    [Array]::Copy($expected, $offset, $expectedChunk, 0, $count)
+                    # Unwritten buffer suffixes still match after the previous comparison.
+                    if (-not [Linq.Enumerable]::SequenceEqual($actual, $expectedChunk)) {
+                        for ($i = 0; $i -lt $count; $i++) {
+                            if ($actual[$i] -ne $expectedChunk[$i]) {
+                                throw "Entry '$($entry.Name)' differs at byte $($offset + $i)."
+                            }
+                        }
+                    }
                 }
+                if ($data.ReadByte() -ne -1) { throw "Entry '$($entry.Name)' holds extra data." }
             }
+            finally { $data.Dispose() }
         }
     }
     finally {
