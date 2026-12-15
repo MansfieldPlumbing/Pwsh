@@ -151,18 +151,14 @@ function global:Invoke-SettingsTouch([float] $X,[float] $Y) {
         switch ($i) {
             0 {
                 $distance = ($layout.Right-$X)/$layout.Unit
-                if ($distance -lt 1.1) { $prefs.Zoom = [Math]::Min(180,$prefs.Zoom+10) }
-                elseif ($distance -ge 2.25 -and $distance -lt 3.35) { $prefs.Zoom = [Math]::Max(60,$prefs.Zoom-10) }
-                elseif ($distance -lt 2.25) { $prefs.Zoom = 100 }
+                if ($distance -lt 1.1) { $prefs.Change(7) }
+                elseif ($distance -ge 2.25 -and $distance -lt 3.35) { $prefs.Change(5) }
+                elseif ($distance -lt 2.25) { $prefs.Change(6) }
                 else { return }
                 $global:ConsoleTextSize = $null
             }
-            1 { $prefs.Highlight = !$prefs.Highlight }
-            2 { $prefs.Sound = !$prefs.Sound }
-            3 { $prefs.Haptics = !$prefs.Haptics }
-            4 { $prefs.Ime = !$prefs.Ime }
+            default { $prefs.Change($i) }
         }
-        $prefs.Save()
         Request-WindowDraw
         return
     }
@@ -887,4 +883,10 @@ elseif ([IO.File]::Exists($global:PROFILE)) {
     }
 }
 $global:ConsoleDirty = $true
+if ($InitialWorkspace) {
+    $panelType = $InitialWorkspace.GetType().Assembly.GetType('AndroidSettings')
+    if ($panelType -and $panelType::Current) {
+        Connect-AndroidSurface $panelType::Current.Window $panelType::Current.Queue
+    }
+}
 Request-WindowDraw

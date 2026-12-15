@@ -1287,7 +1287,14 @@ function Register-InputHandler {
     $Interop::WriteIntPtr($table, 12 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($destroyed))  # onInputQueueDestroyed
 }
 
-Export-ModuleMember -Function New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
+# Settings may already have received these callbacks before the console
+# registered its own handlers. Replay only live handles on the owning thread.
+function Connect-AndroidSurface([IntPtr] $Window, [IntPtr] $Queue) {
+    if ($Queue -ne [IntPtr]::Zero) { $script:InputCallbacks[1].Invoke($script:Activity,$Queue) }
+    if ($Window -ne [IntPtr]::Zero) { $script:Window = $Window }
+}
+
+Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, Open-AudioOutput, Write-AudioOutput,
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,

@@ -43,10 +43,13 @@ try {
     finally { $marshal::FreeHGlobal($envPtr) }
     $modules = $stage.CreateSubdirectory('modules')
     $tools = $stage.CreateSubdirectory('tools')
+    $SettingsFirst = $true
     $image = New-PscWorkspaceImages $PscPath $stage.FullName
     [IO.File]::WriteAllBytes((Join-Path $stage.FullName 'Pwsh.Terminal.dll'),$image.Terminal)
     $path = Join-Path $stage.FullName 'Pwsh.Workspace.dll'
     [IO.File]::WriteAllBytes($path,$image.Workspace)
+    & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscSettings.ps1" -AssemblyPath $path
+    if ($LASTEXITCODE) { throw 'Settings startup test failed' }
     $geometry = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
     $repeat = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
     if (![Linq.Enumerable]::SequenceEqual[byte]($geometry,$repeat)) { throw 'Non-deterministic ARM64 library' }

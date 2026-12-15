@@ -66,6 +66,7 @@ param(
 
     # Explicit PSC source for the ConsoleHost workspace and APK archive.
     [string] $PscPath = '',
+    [switch] $SettingsFirst,
 
     [string[]] $NativeExecutable = @(),
     [string[]] $NativeExecutableSha256 = @(),
@@ -130,6 +131,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'architecture'                          { $Architecture = & $value }
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
+        'settingsfirst'                         { $SettingsFirst = $true }
         'pscpath'                               { $PscPath = & $value }
         'nativeexecutable'                      { $NativeExecutable = & $value }
         'nativeexecutablesha256'                { $NativeExecutableSha256 = & $value }
@@ -144,6 +146,9 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
     }
 }
 
+if ($SettingsFirst -and (!$PscPath -or $Startup -cne 'ConsoleHost' -or $Architecture -cne 'arm64')) {
+    throw '-SettingsFirst requires ARM64 ConsoleHost with -PscPath.'
+}
 if ($Startup -cnotin 'Profile', 'ConsoleHost') {
     Write-Host "[FAIL] -Startup must be Profile or ConsoleHost, not '$Startup'." -ForegroundColor Red
     exit 2
@@ -218,6 +223,7 @@ OPTIONS
                               8  Assemble the unsigned APK archive
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
+  -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
   -PscPath <path>           Compile the ConsoleHost workspace with PSC and
                             use the same compiler for APK assembly.
   -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
@@ -2125,6 +2131,93 @@ function New-FindProfileMethod {
     [pscustomobject]@{ Method = $findProfileMethod; GetFiles = $getFiles; GetFileName = $getFileName }
 }
 
+function Add-JniCallBody {
+    param($Method,[string] $Name,[type] $ReturnType,[type[]] $Parameters)
+    $readPointer = [Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr', [type[]]@([IntPtr], [int]))
+    $pointerSize = [IntPtr].GetProperty('Size').GetMethod
+    $il = $method.GetILGenerator()
+    for ($index = 0; $index -lt $Parameters.Count; $index++) { $il.Emit([Reflection.Emit.OpCodes]::Ldarg, [int16]$index) }
+    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int]$script:JniFunctionTable[$Name])
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
+    $il.Emit([Reflection.Emit.OpCodes]::Mul)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
+    $il.EmitCalli([Reflection.Emit.OpCodes]::Calli, [Runtime.InteropServices.CallingConvention]::Cdecl,
+        $ReturnType, $Parameters)
+    $il.Emit([Reflection.Emit.OpCodes]::Ret)
+}
+
+function Add-SettingsEntry {
+    # Bind PSC's typed controller to the same header-derived calli stubs
+    # used by the owned peer. All callbacks run on the activity thread.
+    param($Owner,[type] $Panel,$Run,$LogWrite)
+    $op = [Reflection.Emit.OpCodes]
+    $public = [Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $ptr = [IntPtr]
+    $unmanaged = [Runtime.InteropServices.UnmanagedCallersOnlyAttribute]
+    $attribute = [Reflection.Emit.CustomAttributeBuilder]::new(
+        $unmanaged.GetConstructor([type[]]@()),[object[]]@(),
+        [Reflection.FieldInfo[]]@($unmanaged.GetField('CallConvs')),
+        [object[]]@(,[type[]]@([Runtime.CompilerServices.CallConvCdecl])))
+    $message = $Owner.DefineMethod('SettingsLog',$public,[void],[type[]]@([string]))
+    $body = $message.GetILGenerator()
+    $body.Emit($op::Ldc_I4_4)
+    $body.Emit($op::Ldstr,'Pwsh')
+    $body.Emit($op::Ldarg_0)
+    $body.Emit($op::Call,$LogWrite)
+    $body.Emit($op::Pop)
+    $body.Emit($op::Ret)
+    $entry = $Owner.DefineMethod('StartSettings',$public,[int],[type[]]@($ptr,[object]))
+    $il = $entry.GetILGenerator()
+    $instance = $il.DeclareLocal($Panel)
+    $il.Emit($op::Newobj,$Panel.GetConstructor([type[]]@()))
+    $il.Emit($op::Stloc,$instance)
+    foreach ($field in $Panel.GetFields([Reflection.BindingFlags]'Public,Instance')) {
+        $type = $field.FieldType
+        if (![Delegate].IsAssignableFrom($type)) { continue }
+        $invoke = $type.GetMethod('Invoke')
+        $argsList = [type[]]@($invoke.GetParameters().ParameterType)
+        if ($field.Name -ceq 'Log') { $target = $message }
+        elseif ($field.Name -ceq 'Launch') { $target = $Run }
+        else {
+            if (!$script:JniFunctionTable.Contains($field.Name)) { throw "Unknown JNI function $($field.Name)" }
+            $target = $Owner.DefineMethod(('Settings'+$field.Name),$public,$invoke.ReturnType,$argsList)
+            Add-JniCallBody $target $field.Name $invoke.ReturnType $argsList
+        }
+        $il.Emit($op::Ldloc,$instance)
+        $il.Emit($op::Ldnull)
+        $il.Emit($op::Ldftn,$target)
+        $il.Emit($op::Newobj,$type.GetConstructor([type[]]@([object],$ptr)))
+        $il.Emit($op::Stfld,$field)
+    }
+    foreach ($slot in 5,7,10,11,12) {
+        $parameters = if ($slot -eq 5) { @($ptr) } else { @($ptr,$ptr) }
+        $receiver = $Owner.DefineMethod("SettingsEvent$slot",$public,[void],[type[]]$parameters)
+        $receiver.SetCustomAttribute($attribute)
+        $body = $receiver.GetILGenerator()
+        $body.Emit($op::Ldarg_0)
+        if ($slot -eq 5) { $body.Emit($op::Ldc_I4_0); $body.Emit($op::Conv_I) }
+        else { $body.Emit($op::Ldarg_1) }
+        $body.Emit($op::Ldc_I4,[int]$slot)
+        $body.Emit($op::Call,$Panel.GetMethod('Event'))
+        $body.Emit($op::Ret)
+        $il.Emit($op::Ldarg_0)
+        $il.Emit($op::Ldind_I)
+        $il.Emit($op::Ldc_I4,[int]($slot*8))
+        $il.Emit($op::Ldftn,$receiver)
+        $il.Emit($op::Call,[Runtime.InteropServices.Marshal].GetMethod('WriteIntPtr',[type[]]@($ptr,[int],$ptr)))
+    }
+    $il.Emit($op::Ldloc,$instance)
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Ldarg_1)
+    $il.Emit($op::Call,$Panel.GetMethod('Begin'))
+    $il.Emit($op::Ldc_I4,[int]0x50575348)
+    $il.Emit($op::Ret)
+    return $entry
+}
+
 function Add-NativePeerMethods {
     # Owned JNI registration, using the admitted jni.h function table. No
     # Mono.Android, Java.Interop, type maps or generated registration strings.
@@ -2133,6 +2226,7 @@ function Add-NativePeerMethods {
         [Parameter(Mandatory)][Reflection.Emit.TypeBuilder] $Owner,
         [Parameter(Mandatory)][Reflection.MethodInfo] $LogWrite,
         [Parameter(Mandatory)][int] $ErrorPriority,
+        [type] $Panel,
         [string] $TypePrefix = 'Dev.MansfieldPlumbing.Pwsh'
     )
     $publicStatic = [Reflection.MethodAttributes]'Public,Static,HideBySig'
@@ -2153,18 +2247,7 @@ function Add-NativePeerMethods {
     foreach ($signature in $signatures) {
         if (-not $script:JniFunctionTable.Contains($signature.Name)) { throw "JNI header lacks $($signature.Name)." }
         $method = $jniType.DefineMethod($signature.Name, $privateStatic, $signature.Return, $signature.Parameters)
-        $il = $method.GetILGenerator()
-        for ($index = 0; $index -lt $signature.Parameters.Count; $index++) { $il.Emit([Reflection.Emit.OpCodes]::Ldarg, [int16]$index) }
-        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
-        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_0)
-        $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
-        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int]$script:JniFunctionTable[$signature.Name])
-        $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-        $il.Emit([Reflection.Emit.OpCodes]::Mul)
-        $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
-        $il.EmitCalli([Reflection.Emit.OpCodes]::Calli, [Runtime.InteropServices.CallingConvention]::Cdecl,
-            $signature.Return, $signature.Parameters)
-        $il.Emit([Reflection.Emit.OpCodes]::Ret)
+        Add-JniCallBody $method $signature.Name $signature.Return $signature.Parameters
         $jniMethods[$signature.Name] = $method
     }
     $check = $jniType.DefineMethod('Check', $privateStatic, [void], [type[]]@([IntPtr]))
@@ -2218,6 +2301,20 @@ function Add-NativePeerMethods {
             [object[]]@(,[type[]]@([Runtime.CompilerServices.CallConvCdecl]))))
         $callback.Receiver = $receiver
     }
+    if ($Panel) {
+        $receiver = $Owner.DefineMethod('SettingsClick',$publicStatic,[void],[type[]]@([IntPtr],[IntPtr],[IntPtr]))
+        $receiver.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
+            $attribute.GetConstructor([type[]]@()), [object[]]@(),
+            [Reflection.FieldInfo[]]@($attribute.GetField('CallConvs')),
+            [object[]]@(,[type[]]@([Runtime.CompilerServices.CallConvCdecl]))))
+        $il = $receiver.GetILGenerator()
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_1)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_2)
+        $il.Emit([Reflection.Emit.OpCodes]::Call,$Panel.GetMethod('Click'))
+        $il.Emit([Reflection.Emit.OpCodes]::Ret)
+        $callbacks += @{ JavaName='onClick'; Descriptor='(Landroid/view/View;)V'; Receiver=$receiver }
+    }
     $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]@([IntPtr]))
     $il = $bind.GetILGenerator()
     $envLocal = $il.DeclareLocal([IntPtr])
@@ -2257,7 +2354,7 @@ function Add-NativePeerMethods {
     $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
     $il.Emit([Reflection.Emit.OpCodes]::Call, $check)
     $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_6)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int](3*$callbacks.Count))
     $il.Emit([Reflection.Emit.OpCodes]::Mul)
     $il.Emit([Reflection.Emit.OpCodes]::Call, $allocate)
     $il.Emit([Reflection.Emit.OpCodes]::Stloc, $methodsLocal)
@@ -2286,7 +2383,7 @@ function Add-NativePeerMethods {
     $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
     $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
     $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_2)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4,[int]$callbacks.Count)
     $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.RegisterNatives)
     $registrationResult = $il.DeclareLocal([int])
     $il.Emit([Reflection.Emit.OpCodes]::Stloc, $registrationResult)
@@ -2763,8 +2860,10 @@ function New-PscGeometryLibrary {
 
 function New-PscWorkspaceImages {
     param([string] $Compiler, [string] $Directory)
+    $classes = @('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs')
+    if ($SettingsFirst) { $classes += 'AndroidSettings' }
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
-        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') @('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs')
+        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
         (Join-Path $script:RepositoryRoot 'modules/Console.psm1') @(
             'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr')
@@ -2842,7 +2941,8 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrProperty $first (Get-ExactProperty ([psobject]) 'BaseObject')), [int])
         $nativeHostType = $module.DefineType('Dev.MansfieldPlumbing.Pwsh.NativeHost',
             [Reflection.TypeAttributes]'Public,Abstract,Sealed,BeforeFieldInit')
-        $bindPeers = Add-NativePeerMethods -Module $module -Owner $nativeHostType -LogWrite $logWrite -ErrorPriority $errorPriority
+        $panel = if ($SettingsFirst) { $WorkspaceType.Assembly.GetType('AndroidSettings',$true) }
+        $bindPeers = Add-NativePeerMethods -Module $module -Owner $nativeHostType -Panel $panel -LogWrite $logWrite -ErrorPriority $errorPriority
         $concat = Get-ExactMethod ([string]) 'Concat' @([string], [string])
         $hexText = { param($value) New-ClrCall $value (Get-ExactMethod ([int]) 'ToString' @([string])) @((New-ClrConstant 'x8' ([string]))) }
         # Gate 2d substrate: Profile.ps1 through the product's path, less
@@ -3176,6 +3276,12 @@ function New-ManagedHostAssemblyBytes {
         $initial = [Linq.Expressions.Expression]::Variable([object], 'initial')
         $ready = if ($WorkspaceType) { & $mark 'WORKSPACE PSC opened before Run' }
                  else { [Linq.Expressions.Expression]::Empty() }
+        $start = $run
+        $peerMark = 'PEERS REGISTERED 2'
+        if ($panel) {
+            $start = Add-SettingsEntry $nativeHostType $panel $run $logWrite
+            $peerMark = 'PEERS REGISTERED 3'
+        }
         [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
             ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @($initial) @(
                 # Set this before the separate Run method can JIT/load SMA.
@@ -3186,10 +3292,10 @@ function New-ManagedHostAssemblyBytes {
                     (New-ClrConstant '1' ([string])))),
                 $initializeEnvironment,
                 (New-StaticCall $bindPeers @($nativeActivity)),
-                (& $mark 'PEERS REGISTERED 2'),
+                (& $mark $peerMark),
                 (New-ClrAssign $initial $openWorkspace),
                 $ready,
-                (New-StaticCall $run @($nativeActivity,$initial)))), $catch)))
+                (New-StaticCall $start @($nativeActivity,$initial)))), $catch)))
         # Gate 2a, kept as an in-process invariant: the host calls it first
         # and requires 'PWSH' (0x50575348) before it calls RunPowerShell.
         [void](Add-PersistedMethod $nativeHostType 'Admit' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @() `
@@ -6909,7 +7015,16 @@ function New-JavaPeerDex {
         @{ Class = $ClassDescriptor; Name = 'onRequestPermissionsResult'; Proto = $permissionProto },
         @{ Class = $ClassDescriptor; Name = 'n_onRequestPermissionsResult'; Proto = $permissionProto }
     )
+    $interfaces = @()
+    $protos = @($voidProto, $resultProto, $permissionProto, $loadProto)
+    if ($SettingsFirst) {
+        $interfaces = @('Landroid/view/View$OnClickListener;')
+        $click = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
+        $protos += $click
+        $methods += @{ Class = $ClassDescriptor; Name = 'onClick'; Proto = $click }
+    }
     $typeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($interface in $interfaces) { [void]$typeSet.Add($interface) }
     $stringSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($method in $methods) {
         [void]$typeSet.Add($method.Class)
@@ -6930,7 +7045,7 @@ function New-JavaPeerDex {
     $sortedTypes = [string[]]@($typeSet | Sort-Object { $stringIndex[$_] })
     $typeIndex = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
     for ($index = 0; $index -lt $sortedTypes.Length; $index++) { $typeIndex.Add($sortedTypes[$index], $index) }
-    $sortedProtos = @(@($voidProto, $resultProto, $permissionProto, $loadProto) | Sort-Object `
+    $sortedProtos = @($protos | Sort-Object `
         @{ Expression = { $typeIndex[$_.Return] } },
         @{ Expression = { ($_.Parameters | ForEach-Object { '{0:D6}' -f $typeIndex[$_] }) -join '' } })
     $protoKey = { param([string] $Return, [string[]] $Parameters) $Return + '(' + ($Parameters -join ',') + ')' }
@@ -6995,7 +7110,7 @@ function New-JavaPeerDex {
         finally { $writer.Dispose(); $stream.Dispose() }
     }
     [pscustomobject]@{
-        SelfDescriptor = $ClassDescriptor; BaseDescriptor = $baseDescriptor; Interfaces = @()
+        SelfDescriptor = $ClassDescriptor; BaseDescriptor = $baseDescriptor; Interfaces = $interfaces
         SortedStrings = $sortedStrings; StringIndex = $stringIndex
         SortedTypes = $sortedTypes; TypeIndex = $typeIndex
         SortedProtos = $sortedProtos; ProtoIndex = $protoIndex; ProtoKey = $protoKey
@@ -7005,7 +7120,7 @@ function New-JavaPeerDex {
         AccessFlags = @{
             '<clinit>' = 0x10008; '<init>' = 0x10001
             'n_onActivityResult' = 0x0102; 'n_onRequestPermissionsResult' = 0x0102
-            'onActivityResult' = 0x0004; 'onRequestPermissionsResult' = 0x0001
+            'onClick' = 0x0101; 'onActivityResult' = 0x0004; 'onRequestPermissionsResult' = 0x0001
         }
     }
 }
@@ -7276,10 +7391,18 @@ function Test-JavaPeerDex {
     $classOffset = [int][BitConverter]::ToUInt32($Dex, 100)
     if ($types[[int][BitConverter]::ToUInt32($Dex, $classOffset)] -cne $ExpectedDescriptor -or
         $types[[int][BitConverter]::ToUInt32($Dex, $classOffset + 8)] -cne 'Landroid/app/NativeActivity;' -or
-        [BitConverter]::ToUInt32($Dex, $classOffset + 12) -ne 0) { throw 'Incorrect owned NativeActivity class shape.' }
+        [BitConverter]::ToUInt32($Dex, $classOffset + 12) -eq 0 -ne (!$SettingsFirst)) { throw 'Incorrect owned NativeActivity class shape.' }
+    if ($SettingsFirst) {
+        $offset = [int][BitConverter]::ToUInt32($Dex,$classOffset+12)
+        if ([BitConverter]::ToUInt32($Dex,$offset) -ne 1 -or
+            $types[[BitConverter]::ToUInt16($Dex,$offset+4)] -cne 'Landroid/view/View$OnClickListener;') {
+            throw 'Settings peer must implement OnClickListener.'
+        }
+    }
     $cursor = [int][BitConverter]::ToUInt32($Dex, $classOffset + 24)
     $counts = @(for ($index = 0; $index -lt 4; $index++) { & $readUleb ([ref]$cursor) })
-    if (($counts -join ',') -cne '0,0,4,2') { throw 'The owned peer must have no fields, four direct methods and two virtual methods.' }
+    $shape = if ($SettingsFirst) { '0,0,4,3' } else { '0,0,4,2' }
+    if (($counts -join ',') -cne $shape) { throw "Expected owned peer fields and methods $shape." }
     $methodOffset = [int][BitConverter]::ToUInt32($Dex, 92)
     $readMethods = [ordered]@{}
     foreach ($count in $counts[2..3]) {
@@ -7297,6 +7420,9 @@ function Test-JavaPeerDex {
     }
     foreach ($name in @('<init>', '<clinit>', 'onActivityResult', 'n_onActivityResult', 'onRequestPermissionsResult', 'n_onRequestPermissionsResult')) {
         if (-not $readMethods.Contains($name)) { throw "The owned peer lacks $name." }
+    }
+    if ($SettingsFirst -and (!$readMethods.Contains('onClick') -or $readMethods.onClick.Flags -ne 0x101)) {
+        throw 'Settings peer lacks native onClick.'
     }
     [pscustomobject]@{ FileSize = $Dex.Length; Descriptor = $ExpectedDescriptor; Methods = $readMethods; Strings = $strings.ToArray() }
 }
@@ -9458,7 +9584,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath)
+              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -9471,6 +9597,7 @@ function Start-PipelineWorker {
                 OutputDirectory = $OutputDirectory
                 SigningKeyPath  = $SigningKeyPath
                 PscPath         = $PscPath
+                SettingsFirst   = [bool]$SettingsFirst
                 NativeExecutable = $NativeExecutable
                 NativeExecutableSha256 = $NativeExecutableSha256
                 Startup         = $Startup
@@ -9514,6 +9641,7 @@ function Start-PipelineWorker {
         OutputDirectory = $OutputDirectory
         SigningKeyPath  = $SigningKeyPath
         PscPath         = $PscPath
+        SettingsFirst   = [bool]$SettingsFirst
         NativeExecutable = $NativeExecutable
         NativeExecutableSha256 = $NativeExecutableSha256
         Startup         = $Startup
