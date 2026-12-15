@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][hashtable] $Bindings)
 
 # The Android binding creates the delegates and obtains nativeLibraryDir on the
-# activity thread. All process I/O happens on the console worker.
+# activity thread. Redirected I/O runs on the worker. PTY ticks are nonblocking.
 $script:Native = $Bindings
 $script:Marshal = [Runtime.InteropServices.Marshal]
 
@@ -26,6 +26,22 @@ function New-NativeStringVector([string[]] $Values, [Collections.Generic.List[In
     catch { $m::FreeHGlobal($vector); throw }
 }
 
+# The static Linux Codex client does not find Android's system CA directory.
+# Supply PEM roots only to that child. Leave explicit trust settings alone.
+function New-CodexTrustBundle($Child) {
+    $roots = '/apex/com.android.conscrypt/cacerts'
+    if (![IO.Directory]::Exists($roots)) { $roots = '/system/etc/security/cacerts' }
+    if (![IO.Directory]::Exists($roots)) { return }
+    $bundle = [Text.StringBuilder]::new()
+    foreach ($path in [IO.Directory]::EnumerateFiles($roots,'*.0')) {
+        $pem = [regex]::Match([IO.File]::ReadAllText($path),'(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----')
+        if ($pem.Success) { [void]$bundle.AppendLine($pem.Value) }
+    }
+    if (!$bundle.Length) { throw 'Android certificate store unavailable.' }
+    $Child.Bundle = [IO.Path]::Combine($env:TMPDIR,"codex-$([guid]::NewGuid()).pem")
+    [IO.File]::WriteAllText($Child.Bundle,$bundle.ToString())
+}
+
 function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
     $native = $script:Native
     $m = $script:Marshal
@@ -46,35 +62,60 @@ function Start-InstalledProcess($Child, [string] $Path, [string[]] $Arguments) {
         $actionsReady = $true
         Assert-SpawnResult ($native.AttrInit.Invoke($attr)) 'posix_spawnattr_init'
         $attrReady = $true
-        Assert-SpawnResult ($native.SetGroup.Invoke($attr, 0)) 'posix_spawnattr_setpgroup'
-        Assert-SpawnResult ($native.SetFlags.Invoke($attr, 2)) 'posix_spawnattr_setflags' # POSIX_SPAWN_SETPGROUP
+        if ($Child.Pty) {
+            # Opening the slave after setsid gives the child its controlling
+            # terminal. Keep the path alive until spawn consumes the actions.
+            $parents[0] = $native.OpenPt.Invoke(0x80902) # O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC
+            if ($parents[0] -lt 0) { throw "posix_openpt failed (errno $($m::GetLastPInvokeError()))." }
+            if ($native.GrantPt.Invoke($parents[0]) -lt 0) { throw "grantpt failed (errno $($m::GetLastPInvokeError()))." }
+            if ($native.UnlockPt.Invoke($parents[0]) -lt 0) { throw "unlockpt failed (errno $($m::GetLastPInvokeError()))." }
+            $slave = $m::AllocCoTaskMem(128)
+            $strings.Add($slave)
+            Assert-SpawnResult ($native.PtsName.Invoke($parents[0], $slave, [IntPtr]128)) 'ptsname_r'
+            Resize-PwshPty $Child $Child.Columns $Child.Rows
+            Assert-SpawnResult ($native.SetFlags.Invoke($attr, 128)) 'POSIX_SPAWN_SETSID'
+            Assert-SpawnResult ($native.AddOpen.Invoke($actions, 0, $slave, 2, 0)) 'posix_spawn_file_actions_addopen'
+            foreach ($fd in 1, 2) {
+                Assert-SpawnResult ($native.AddDup.Invoke($actions, 0, $fd)) 'posix_spawn_file_actions_adddup2'
+            }
+        }
+        else {
+            Assert-SpawnResult ($native.SetGroup.Invoke($attr, 0)) 'posix_spawnattr_setpgroup'
+            Assert-SpawnResult ($native.SetFlags.Invoke($attr, 2)) 'posix_spawnattr_setflags' # POSIX_SPAWN_SETPGROUP
 
-        for ($i = 0; $i -lt 3; $i++) {
-            if ($native.SocketPair.Invoke(1, 0x80001, 0, $scratch) -lt 0) { # AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
-                $errno = $m::GetLastPInvokeError()
-                throw "socketpair failed (errno $errno)."
-            }
-            $parents[$i] = $m::ReadInt32($scratch)
-            $children[$i] = $m::ReadInt32($scratch, 4)
-            if ($children[$i] -lt 3) {
-                # Keep each dup2 source away from the child's standard descriptors.
-                $moved = $native.Dup.Invoke($children[$i], 1030, 3) # F_DUPFD_CLOEXEC
-                if ($moved -lt 0) {
+            for ($i = 0; $i -lt 3; $i++) {
+                if ($native.SocketPair.Invoke(1, 0x80001, 0, $scratch) -lt 0) { # AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
                     $errno = $m::GetLastPInvokeError()
-                    throw "fcntl failed (errno $errno)."
+                    throw "socketpair failed (errno $errno)."
                 }
-                [void]$native.Close.Invoke($children[$i])
-                $children[$i] = $moved
+                $parents[$i] = $m::ReadInt32($scratch)
+                $children[$i] = $m::ReadInt32($scratch, 4)
+                if ($children[$i] -lt 3) {
+                    # Keep each dup2 source away from the child's standard descriptors.
+                    $moved = $native.Dup.Invoke($children[$i], 1030, 3) # F_DUPFD_CLOEXEC
+                    if ($moved -lt 0) {
+                        $errno = $m::GetLastPInvokeError()
+                        throw "fcntl failed (errno $errno)."
+                    }
+                    [void]$native.Close.Invoke($children[$i])
+                    $children[$i] = $moved
+                }
+                Assert-SpawnResult ($native.AddDup.Invoke($actions, $children[$i], $i)) 'posix_spawn_file_actions_adddup2'
             }
-            Assert-SpawnResult ($native.AddDup.Invoke($actions, $children[$i], $i)) 'posix_spawn_file_actions_adddup2'
         }
 
         $argv = New-NativeStringVector (@($Path) + $Arguments) $strings
         # Managed environment changes on Android are absent from libc environ.
         # Pass the same process environment PowerShell sees to the native child.
         $variables = @([Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+        if ($Child.Pty) { $variables = @($variables -cnotmatch '^TERM=') + 'TERM=xterm-256color' }
+        if ([IO.Path]::GetFileName($Path) -ceq 'libpwsh-tool-codex.so' -and
+            !$env:CODEX_CA_CERTIFICATE -and !$env:SSL_CERT_FILE) {
+            New-CodexTrustBundle $Child
+            if ($Child.Bundle) { $variables += "CODEX_CA_CERTIFICATE=$($Child.Bundle)" }
+        }
         $envp = New-NativeStringVector $variables $strings
-        $result = $native.Spawn.Invoke($scratch, $strings[0], $actions, $attr, $argv, $envp)
+        $result = $native.Spawn.Invoke($scratch, $m::ReadIntPtr($argv), $actions, $attr, $argv, $envp)
         if ($result -eq 0) { $Child.Id = $m::ReadInt32($scratch) }
         else { Assert-SpawnResult $result 'posix_spawn' }
     }
@@ -136,7 +177,7 @@ function Invoke-PwshNative {
     if (-not [IO.File]::Exists($path)) { throw "No installer-packaged executable named '$Name'." }
 
     $memory = [IntPtr]::Zero
-    $child = @{ Id = 0; Fds = [int[]]@(-1, -1, -1) }
+    $child = @{ Pty = $false; Id = 0; Fds = [int[]]@(-1, -1, -1) }
     $reaped = $false
     $inputBytes = [Text.Encoding]::UTF8.GetBytes($InputText)
     $inputOffset = 0
@@ -211,9 +252,141 @@ function Invoke-PwshNative {
             while ($waited -lt 0 -and $m::GetLastPInvokeError() -eq 4)
             $global:LASTEXITCODE = 128 + 9
         }
+        if ($child.Bundle) { [IO.File]::Delete($child.Bundle) }
         foreach ($fd in $child.Fds) { if ($fd -ge 0) { [void]$native.Close.Invoke($fd) } }
         if ($memory -ne [IntPtr]::Zero) { $m::FreeHGlobal($memory) }
     }
 }
 
-Export-ModuleMember -Function Invoke-PwshNative
+# Resolve the additional libc exports only when opening the first terminal.
+# A missing PTY entry point must not disable the redirected worker.
+function Initialize-PtyBindings {
+    if ($script:Native.ContainsKey('OpenPt')) { return }
+    $p = [IntPtr]
+    $script:Native = $script:Native + @{
+        OpenPt = Get-NativeExport libc.so posix_openpt ([int]) @([int]) -CaptureError
+        GrantPt = Get-NativeExport libc.so grantpt ([int]) @([int]) -CaptureError
+        UnlockPt = Get-NativeExport libc.so unlockpt ([int]) @([int]) -CaptureError
+        PtsName = Get-NativeExport libc.so ptsname_r ([int]) @([int], $p, $p)
+        Ioctl = Get-NativeExport libc.so ioctl ([int]) @([int], $p, $p) -CaptureError
+        AddOpen = Get-NativeExport libc.so posix_spawn_file_actions_addopen ([int]) @($p, [int], $p, [int], [uint32])
+        Read = Get-NativeExport libc.so read $p @([int], $p, $p) -CaptureError
+        Write = Get-NativeExport libc.so write $p @([int], $p, $p) -CaptureError
+    }
+}
+
+function Start-PwshPty {
+    param(
+        [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z0-9][a-z0-9-]{0,47}\z' })][string] $Name,
+        [string[]] $ArgumentList = @(),
+        [ValidateRange(1,32767)][int] $Columns = 80,
+        [ValidateRange(1,32767)][int] $Rows = 24
+    )
+    $path = [IO.Path]::Combine($script:Native.Directory, "libpwsh-tool-$Name.so")
+    if (-not [IO.File]::Exists($path)) { throw "No installer-packaged executable named '$Name'." }
+    Initialize-PtyBindings
+    $pty = @{
+        Pty = $true; Id = 0; Fds = [int[]]@(-1); Columns = $Columns; Rows = $Rows
+        Exited = $false; ExitCode = $null; Reaped = $false; Memory = [IntPtr]::Zero
+        Bytes = [byte[]]::new(4096); Chars = [char[]]::new(4097); Decoder = [Text.Encoding]::UTF8.GetDecoder()
+        Pending = [IO.MemoryStream]::new(); Offset = 0
+    }
+    try {
+        $pty.Memory = $script:Marshal::AllocHGlobal(4096)
+        Start-InstalledProcess $pty $path $ArgumentList
+        return $pty
+    }
+    catch { Stop-PwshPty $pty; throw }
+}
+
+function Resize-PwshPty($Pty, [ValidateRange(1,32767)][int] $Columns, [ValidateRange(1,32767)][int] $Rows) {
+    if ($Pty.Exited -or $Pty.Reaped) { return }
+    $m = $script:Marshal
+    $m::WriteInt16($Pty.Memory, 0, $Rows)
+    $m::WriteInt16($Pty.Memory, 2, $Columns)
+    $m::WriteInt32($Pty.Memory, 4, 0)
+    if ($script:Native.Ioctl.Invoke($Pty.Fds[0], [IntPtr]0x5414, $Pty.Memory) -lt 0) {
+        throw "TIOCSWINSZ failed (errno $($m::GetLastPInvokeError()))."
+    }
+    $Pty.Columns = $Columns
+    $Pty.Rows = $Rows
+}
+
+function Send-PwshPty($Pty, [string] $Text) {
+    if ($Pty.Exited -or $Pty.Reaped -or !$Text.Length) { return }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+    if ($Pty.Pending.Length + $bytes.Length -gt 1MB) { throw 'PTY input queue exceeded 1 MiB.' }
+    $Pty.Pending.Write($bytes, 0, $bytes.Length)
+}
+
+function Receive-PwshPty($Pty) {
+    # One bounded turn per tab. Keep byte offsets across short writes and
+    # decoder state across reads, even for escape sequences with no newline.
+    if ($Pty.Exited) { return '' }
+    $m = $script:Marshal
+    $native = $script:Native
+    $fd = $Pty.Fds[0]
+    $memory = $Pty.Memory
+    $remaining = [int]$Pty.Pending.Length - $Pty.Offset
+    if ($remaining -gt 0 -and !$Pty.Reaped) {
+        $length = [Math]::Min(4096, $remaining)
+        $m::Copy($Pty.Pending.GetBuffer(), $Pty.Offset, $memory, $length)
+        $sent = [int]$native.Write.Invoke($fd, $memory, [IntPtr]$length)
+        if ($sent -lt 0) {
+            $errno = $m::GetLastPInvokeError()
+            if ($errno -notin 4, 5, 11) { throw "PTY write failed (errno $errno)." }
+        }
+        elseif ($sent -eq $remaining) { $Pty.Pending.SetLength(0); $Pty.Offset = 0 }
+        else { $Pty.Offset += $sent }
+    }
+    if (!$Pty.Reaped) {
+        $waited = $native.Wait.Invoke($Pty.Id, $memory, 1)
+        if ($waited -gt 0) {
+            $Pty.Reaped = $true
+            $status = $m::ReadInt32($memory)
+            $signal = $status -band 0x7f
+            $Pty.ExitCode = if ($signal) { 128 + $signal } else { ($status -shr 8) -band 255 }
+        }
+        elseif ($waited -lt 0) {
+            $errno = $m::GetLastPInvokeError()
+            if ($errno -eq 10) { $Pty.Reaped = $true }
+            elseif ($errno -ne 4) { throw "PTY waitpid failed (errno $errno)." }
+        }
+    }
+    $count = [int]$native.Read.Invoke($fd, $memory, [IntPtr]4096)
+    if ($count -lt 0) {
+        $errno = $m::GetLastPInvokeError()
+        if ($errno -eq 4) { return '' }
+        # Linux masters report EIO when the last slave closes.
+        if ($errno -notin 5, 11) { throw "PTY read failed (errno $errno)." }
+        $count = 0
+    }
+    $done = $Pty.Reaped -and !$count
+    if ($count) { $m::Copy($memory, $Pty.Bytes, 0, $count) }
+    $n = $Pty.Decoder.GetChars($Pty.Bytes, 0, $count, $Pty.Chars, 0, $done)
+    if ($done) { Stop-PwshPty $Pty }
+    return [string]::new($Pty.Chars, 0, $n)
+}
+
+function Stop-PwshPty($Pty) {
+    if (!$Pty -or $Pty.Exited) { return }
+    $native = $script:Native
+    $m = $script:Marshal
+    try {
+        if ($Pty.Id -gt 0 -and !$Pty.Reaped) {
+            [void]$native.Kill.Invoke(-$Pty.Id, 9)
+            do { $waited = $native.Wait.Invoke($Pty.Id, $Pty.Memory, 0) }
+            while ($waited -lt 0 -and $m::GetLastPInvokeError() -eq 4)
+            $Pty.ExitCode = 137
+        }
+    }
+    finally {
+        $Pty.Exited = $true
+        if ($Pty.Fds[0] -ge 0) { [void]$native.Close.Invoke($Pty.Fds[0]); $Pty.Fds[0] = -1 }
+        if ($Pty.Memory -ne [IntPtr]::Zero) { $m::FreeHGlobal($Pty.Memory); $Pty.Memory = [IntPtr]::Zero }
+        $Pty.Pending.Dispose()
+        if ($Pty.Bundle) { [IO.File]::Delete($Pty.Bundle) }
+    }
+}
+
+Export-ModuleMember -Function Invoke-PwshNative, Start-PwshPty, Send-PwshPty, Receive-PwshPty, Resize-PwshPty, Stop-PwshPty

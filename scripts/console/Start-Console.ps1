@@ -24,6 +24,12 @@ if ([IO.File]::Exists($nativeModule)) {
     try {
         $sessionOptions.NativeBindings = Get-AndroidProcessBindings
         $sessionOptions.NativeModulePath = $nativeModule
+        Import-Module $nativeModule -ArgumentList (,$sessionOptions.NativeBindings)
+        $global:WorkspaceTools = @(
+            foreach ($path in [IO.Directory]::EnumerateFiles($sessionOptions.NativeBindings.Directory,'libpwsh-tool-*.so')) {
+                if ([IO.Path]::GetFileName($path) -cmatch '^libpwsh-tool-([a-z0-9][a-z0-9-]{0,47})\.so$') { $Matches[1] }
+            }
+        )
     }
     catch { $nativeError = $_.Exception.Message; $sessionOptions = @{} }
 }
@@ -34,7 +40,8 @@ function global:Open-ConsoleTab {
 }
 Open-ConsoleTab
 if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
-function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script) {
+function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string] $Tool) {
+    if ($global:EditorTab) { Hide-WorkspaceKeyboard }
     $global:AppMenu = $null
     Stop-LooperTimer
     $global:G.Mode = 'done'
@@ -49,15 +56,26 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script) {
             2 { [void]$global:ConsoleTabs.Close() }
             4 {
                 $global:ConsoleTabs.OpenSettings()
-                Hide-SoftKeyboard
+                Hide-WorkspaceKeyboard
                 $global:ConsoleKeyboard = $false
             }
-            3 { Stop-ConsoleSubmission $global:ConsoleTabs.Active.Session }
+            3 {
+                if ($global:ConsoleTabs.Active.Pty) {
+                    $global:ConsoleTabs.Active.Close()
+                    $global:ConsoleTabs.Active.Caption += ' [stopped]'
+                }
+                else { Stop-ConsoleSubmission $global:ConsoleTabs.Active.Session }
+            }
+            6 {
+                Add-TerminalTab $global:ConsoleTabs $Tool
+                Start-LooperTimer -Name Terminal -Milliseconds 25
+            }
             default { $global:ConsoleTabs.Cycle($Action) }
         }
     }
     catch {
         if ($global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings) { $global:ConsoleTabs.Settings.Warning = 'Could not open session' }
+        elseif ($global:ConsoleTabs.Active.App) { $global:ConsoleTabs.Active.Failure = $_.Exception.Message }
         else { $global:ConsoleTabs.Active.Model.Write('Error', "$($_.Exception.Message)`n") }
     }
     $global:ConsoleAtWall = $false
@@ -69,7 +87,7 @@ function global:ConvertTo-CanvasColor([int] $Rgb) {
 
 function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [float] $Width, [float] $Height, [float] $Button) {
     $prefs = $global:ConsoleTabs.Settings
-    $unit = [Math]::Min([double]$Button, $Height / 8)
+    $unit = [Math]::Min([double]$Button, $Height / 9)
     $w = [Math]::Min($Width - 0.64*$unit, 12*$unit)
     $x = $Left + ($Width-$w)/2
     $r = $x + $w
@@ -81,9 +99,9 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     Add-CanvasText $Canvas 'Settings' -X $x -Y ($Top+0.84*$unit) -Size (0.51*$unit) -Color $fg -Typeface $font
     Add-CanvasText $Canvas 'Appearance' -X $x -Y ($Top+1.55*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
     Add-CanvasText $Canvas 'Feedback' -X $x -Y ($Top+4.69*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
-    $names = 'Text size','Syntax highlighting','Scroll boundary sound','Touch vibration'
-    $states = $false,$prefs.Highlight,$prefs.Sound,$prefs.Haptics
-    $rows = [float[]]@(1.8,2.96,4.94,6.10)
+    $names = 'Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition'
+    $states = $false,$prefs.Highlight,$prefs.Sound,$prefs.Haptics,$prefs.Ime
+    $rows = [float[]]@(1.8,2.96,4.94,6.10,7.26)
     for ($i=0; $i -lt $rows.Length; $i++) {
         $y = $Top + $rows[$i]*$unit
         $rows[$i] = $y
@@ -102,7 +120,7 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
             Add-CanvasCircle $Canvas $cx ($y+0.55*$unit) (0.145*$unit) -Color $thumb
         }
     }
-    if ($prefs.Warning) { Add-CanvasText $Canvas $prefs.Warning -X $x -Y ($Top+7.73*$unit) -Size (0.26*$unit) -Color $fg -Typeface $font }
+    if ($prefs.Warning) { Add-CanvasText $Canvas $prefs.Warning -X $x -Y ($Top+8.8*$unit) -Size (0.26*$unit) -Color $fg -Typeface $font }
     $global:SettingsLayout = @{ Left=$x; Right=$r; Rows=$rows; Unit=$unit }
 }
 
@@ -125,6 +143,7 @@ function global:Invoke-SettingsTouch([float] $X,[float] $Y) {
             1 { $prefs.Highlight = !$prefs.Highlight }
             2 { $prefs.Sound = !$prefs.Sound }
             3 { $prefs.Haptics = !$prefs.Haptics }
+            4 { $prefs.Ime = !$prefs.Ime }
         }
         $prefs.Save()
         Request-WindowDraw
@@ -137,7 +156,7 @@ function global:Open-AppMenu {
     $global:G.Mode = 'done'
     $global:G.LastTapTicks = 0L
     $apps = $global:ConsoleTabs.Apps($env:PWSH_USER_SCRIPTS)
-    $global:AppMenu = @{ Files=$apps; First=0; Press=-2 }
+    $global:AppMenu = @{ Files=(@($global:WorkspaceTools | Where-Object { $_ }) + $apps); First=0; Press=-2 }
     Request-WindowDraw
 }
 
@@ -157,7 +176,11 @@ function global:Show-AppMenu($Canvas) {
     $menu.Paged = $menu.Files.Count -gt $limit
     if ($menu.Paged) { $limit-- }
     $menu.Count = [Math]::Min($limit,$menu.Files.Count-$menu.First)
-    for ($i=0; $i -lt $menu.Count; $i++) { $labels.Add($menu.Files[$menu.First+$i].Name) }
+    for ($i=0; $i -lt $menu.Count; $i++) {
+        $item = $menu.Files[$menu.First+$i]
+        if ($item -is [string]) { $labels.Add("Terminal / $item") }
+        else { $labels.Add("Apps / $($item.Name)") }
+    }
     if ($menu.Paged) { $labels.Add('More apps   ›') }
     $menu.Left = $left; $menu.Right = $right; $menu.Top = $top; $menu.Unit = $u; $menu.Rows = $labels.Count
     $bottom = $top+$labels.Count*$u
@@ -168,7 +191,6 @@ function global:Show-AppMenu($Canvas) {
         if ($i -eq 2) { Add-CanvasRect $Canvas ($left+4) $y ($right-4) ($y+2) -Color (ConvertTo-CanvasColor 0x505050) }
         $fs = 0.30*$u
         $label = $labels[$i]
-        if ($i -ge 3 -and $i -lt 3+$menu.Count) { $label = "Apps / $label" }
         $advance = Measure-CanvasText $label -Size $fs -Typeface $global:TabFont
         if ($advance -gt $right-$left-0.5*$u) { $fs *= ($right-$left-0.5*$u)/$advance }
         Add-CanvasText $Canvas $label -X ($left+0.25*$u) -Y ($y+0.61*$u) -Size $fs -Color (ConvertTo-CanvasColor 0xf5f5f5) -Typeface $global:TabFont
@@ -250,6 +272,25 @@ Register-WindowDrawHandler {
         Show-AppMenu $Canvas
         return
     }
+    if ($tabs.Active.App) {
+        $view = $tabs.Active
+        $app = $view.App
+        $saved = Save-CanvasState $Canvas
+        try {
+            Move-CanvasOrigin $Canvas $inset.Left $gridTop
+            if ((Set-CanvasClip $Canvas 0 0 $areaW $areaH) -and !$view.Failure) {
+                $null = & $app.Draw $app.State $Canvas $areaW $areaH
+                if ($app.State.Animating) { Start-LooperTimer -Name Canvas -Milliseconds 80 }
+            }
+        }
+        catch { $view.Failure = $_.Exception.Message; Write-AndroidLog 'Canvas app draw failed' }
+        finally { Restore-CanvasState $Canvas $saved }
+        if ($view.Failure) {
+            Add-CanvasText $Canvas $view.Failure -X $inset.Left -Y ($gridTop+$bar) -Size ($bar/5) -Color $fg
+        }
+        Show-AppMenu $Canvas
+        return
+    }
     if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30 * $tabs.Settings.Zoom / 100) }
     $textSize = [float]$global:ConsoleTextSize
     $cell = Get-TextCell $textSize
@@ -257,7 +298,11 @@ Register-WindowDrawHandler {
     $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
     $m = $global:ConsoleTabs.Active.Model
     if ($m.GetCols() -ne $cols -or $m.GetRows() -ne $rows) { $m.Resize($cols, $rows) }   # reflow
-    if ($tabs.Settings.Highlight) { $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText())) } else { $m.SetEditorColors($null) }   # the prompt line, highlighted by SMA's tokens
+    if ($tabs.Active.Pty) {
+        $pty = $tabs.Active.Pty
+        if ($pty.Columns -ne $cols -or $pty.Rows -ne $rows) { Resize-PwshPty $pty $cols $rows }
+    }
+    elseif ($tabs.Settings.Highlight) { $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText())) } else { $m.SetEditorColors($null) }   # the prompt line, highlighted by SMA's tokens
     $frame = New-ConsoleFrame $m
     [void]$m.Compose($frame)
     $cw = [float]$cell.Width; $ch = [float]$cell.Height
@@ -315,11 +360,41 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
     $l = $global:ConsoleLayout
     @([int][Math]::Floor(($Y - $l.Top) / $l.CellH), [int][Math]::Floor(($X - $l.Left) / $l.CellW))
 }
+Register-LooperTimer -Name Canvas -OnElapsed {
+    if ($global:ConsoleTabs.Active.App) { Request-WindowDraw }
+}
+Register-LooperTimer -Name Terminal -OnElapsed {
+    $pending = $dirty = $false
+    foreach ($tab in $global:ConsoleTabs.Items) {
+        if (!$tab.Pty -or !$tab.Busy()) { continue }
+        try {
+            $text = Receive-PwshPty $tab.Pty
+            if ($text.Length) {
+                $reply = $tab.Model.Terminal.Feed($text)
+                if ($reply -and $tab.Busy()) { Send-PwshPty $tab.Pty $reply }
+                if ($tab -eq $global:ConsoleTabs.Active) { $dirty = $true }
+            }
+        }
+        catch {
+            $tab.Close()
+            [void]$tab.Model.Terminal.Feed("`r`n$($_.Exception.Message)")
+        }
+        if ($tab.Busy()) { $pending = $true }
+        else {
+            $tab.Caption += " [$($tab.Pty.ExitCode)]"
+            $tab.Attention = $tab -ne $global:ConsoleTabs.Active
+            $dirty = $true
+        }
+    }
+    if ($pending) { Start-LooperTimer -Name Terminal -Milliseconds 25 }
+    if ($dirty) { Request-WindowDraw }
+}
 Register-LooperTimer -Name Command -OnElapsed {
     if ($global:ConsoleTabs.Drain()) { Start-LooperTimer -Name Command -Milliseconds 40 }
     Request-WindowDraw
 }
 Register-ActivityDestroyHandler {
+    Close-AndroidEditor
     Remove-AndroidTypeface $global:TabFont
     $global:TabFont = [IntPtr]::Zero
     foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
@@ -343,9 +418,71 @@ function global:Invoke-ConsoleCommand {
     $global:ConsoleDirty = $true
 }
 $global:ConsoleKeyboard = $false
+function global:Hide-WorkspaceKeyboard {
+    Hide-SoftKeyboard
+    if ($global:EditorTab) {
+        Stop-LooperTimer -Name Editor
+        $global:EditorTab.Model.EditorSetComposition('')
+        $global:EditorTab = $null
+        Close-AndroidEditor
+    }
+    $global:ConsoleKeyboard = $false
+}
+function global:Show-WorkspaceKeyboard {
+    $tab = $global:ConsoleTabs.Active
+    if ($tab.App) { return }
+    if ($global:ConsoleTabs.Settings.Ime) {
+        try {
+            Open-AndroidEditor
+            $global:EditorTab = $tab
+            $global:EditorIdle = 0
+            $global:Preedit = ''
+            Start-LooperTimer -Name Editor -Milliseconds 40
+        }
+        catch { Write-AndroidLog "IME unavailable: $($_.Exception.Message)" }
+    }
+    Show-SoftKeyboard
+    $global:ConsoleKeyboard = $true
+}
+Register-LooperTimer -Name Editor -OnElapsed {
+    $tab = $global:EditorTab
+    if (!$tab -or $tab -ne $global:ConsoleTabs.Active) { return }
+    try {
+        $edit = Read-AndroidEditor
+        $model = $tab.Model
+        $preview = if ($edit.Composing) { $edit.Text } else { '' }
+        $changed = $global:Preedit -cne $preview
+        if ($changed) {
+            $global:Preedit = $preview
+            $model.EditorSetComposition($preview)
+        }
+        if (!$edit.Composing -and ($edit.Delete -or $edit.Text.Length)) {
+            $changed = $true
+            if ($tab.Pty) {
+                if ($tab.Busy()) {
+                    if ($edit.Delete) { Send-PwshPty $tab.Pty "`u{7f}" }
+                    if ($edit.Text) { Send-PwshPty $tab.Pty ($edit.Text.Replace("`n","`r")) }
+                }
+            }
+            else {
+                if ($edit.Delete) { $model.EditorBackspace() }
+                if ($edit.Text.EndsWith("`n")) {
+                    $model.EditorInsert($edit.Text.Substring(0,$edit.Text.Length-1))
+                    Invoke-ConsoleCommand
+                }
+                elseif ($edit.Text) { $model.EditorInsert($edit.Text) }
+            }
+        }
+        if ($changed) { Request-WindowDraw }
+        if ((Get-SystemBarInsets -Keyboard).Bottom -le (Get-SystemBarInsets).Bottom) { $global:EditorIdle++ }
+        else { $global:EditorIdle = 0 }
+        if ($global:EditorIdle -gt 30) { Hide-WorkspaceKeyboard }
+        else { Start-LooperTimer -Name Editor -Milliseconds 40 }
+    }
+    catch { Hide-WorkspaceKeyboard; Write-AndroidLog 'IME input failed' }
+}
 function global:Switch-ConsoleKeyboard {
-    if ($global:ConsoleKeyboard) { Hide-SoftKeyboard } else { Show-SoftKeyboard }
-    $global:ConsoleKeyboard = -not $global:ConsoleKeyboard
+    if ($global:ConsoleKeyboard) { Hide-WorkspaceKeyboard } else { Show-WorkspaceKeyboard }
     if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
 }
 
@@ -359,7 +496,11 @@ Register-LooperTimer -OnElapsed {
         'pending' {
             $g.Mode = 'done'; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
             $text = Get-AndroidClipboard
-            if ($text.Length -gt 0) { $global:ConsoleTabs.Active.Model.EditorInsert($text) }
+            $tab = $global:ConsoleTabs.Active
+            if ($text.Length -gt 0 -and $tab.Pty) {
+                if ($tab.Busy()) { Send-PwshPty $tab.Pty ($tab.Model.Terminal.Paste($text)) }
+            }
+            elseif ($text.Length -gt 0) { $tab.Model.EditorInsert($text) }
             Write-AndroidLog ("CONSOLE PASTED {0} chars" -f $text.Length); Request-WindowDraw
         }
         'pending2' { $g.Mode = 'done'; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }; Invoke-ConsoleCommand; Request-WindowDraw }
@@ -389,7 +530,11 @@ Register-InputHandler -Handle {
                 if ($row -eq 0) { Switch-ConsoleTab 0 }
                 elseif ($row -eq 1) { Switch-ConsoleTab 4 }
                 elseif ($row -eq 2) { Switch-ConsoleTab 5 $global:WorkspaceScript }
-                elseif ($row -lt 3+$menu.Count) { Switch-ConsoleTab 5 $menu.Files[$menu.First+$row-3] }
+                elseif ($row -lt 3+$menu.Count) {
+                    $item = $menu.Files[$menu.First+$row-3]
+                    if ($item -is [string]) { Switch-ConsoleTab 6 -Tool $item }
+                    else { Switch-ConsoleTab 5 $item }
+                }
                 else {
                     $menu.First = ($menu.First+$menu.Count) % $menu.Files.Count
                     $menu.Press = -1
@@ -420,6 +565,41 @@ Register-InputHandler -Handle {
         }
         if ($settingsOpen) {
             if ($Event.KeyCode -eq 111) { Switch-ConsoleTab 2 }
+            return $true
+        }
+        if ($global:ConsoleTabs.Active.App) {
+            $view = $global:ConsoleTabs.Active
+            $app = $view.App
+            try {
+                if (!$view.Failure -and (& $app.Input $app.State $Event 0 0)) { Request-WindowDraw; return $true }
+            }
+            catch { $view.Failure = $_.Exception.Message; Request-WindowDraw }
+            return $false
+        }
+        $tab = $global:ConsoleTabs.Active
+        # KeyCharacterMap marks a pending combining accent with the high bit.
+        if ($Event.Unicode -lt 0) {
+            $tab.Accent = $Event.Unicode -band 0x7fffffff
+            if (!$m.Terminal) { $m.EditorSetComposition([char]::ConvertFromUtf32($tab.Accent)) }
+            $global:ConsoleDirty = $true
+            return $true
+        }
+        if ($tab.Accent -and ($Event.Unicode -gt 0 -or $Event.KeyCode -in 67,111,66,160,19,20,21,22)) {
+            $accent = $tab.Accent
+            $tab.Accent = 0
+            $m.EditorSetComposition('')
+            $global:ConsoleDirty = $true
+            if ($Event.KeyCode -in 67,111) { return $true }
+            if ($Event.Unicode -ge 32) {
+                $joined = Join-AndroidDeadKey $accent $Event.Unicode
+                if (!$m.Terminal) { $m.EditorInsert($joined) }
+                elseif ($tab.Busy()) { Send-PwshPty $tab.Pty $joined }
+                return $true
+            }
+        }
+        if ($m.Terminal) {
+            $inputText = $m.Terminal.Key($Event.KeyCode,$Event.Unicode,$Event.MetaState)
+            if ($inputText -and $global:ConsoleTabs.Active.Busy()) { Send-PwshPty $global:ConsoleTabs.Active.Pty $inputText }
             return $true
         }
         if ($global:ConsoleTabs.Active.Session.Invocation -and ($Event.KeyCode -eq 111 -or
@@ -460,6 +640,7 @@ Register-InputHandler -Handle {
                 Stop-LooperTimer
                 $g.LastTapTicks = 0L
                 if ($target -eq $tabs.Settings) { Switch-ConsoleTab 4; return $true }
+                if ($global:EditorTab) { Hide-WorkspaceKeyboard }
                 $tabs.Select($target)
                 $global:ConsoleAtWall = $false
                 Request-WindowDraw
@@ -479,6 +660,33 @@ Register-InputHandler -Handle {
     if ($global:ConsoleBar.Tab -ne $global:ConsoleTabs.Active) { return $true }
     if ($settingsOpen) {
         if ($Event.Action -eq 0) { Invoke-SettingsTouch $Event.X $Event.Y }
+        return $true
+    }
+    $view = $global:ConsoleTabs.Active
+    if ($view.App) {
+        $app = $view.App
+        try {
+            if (!$view.Failure -and (& $app.Input $app.State $Event ($Event.X-$l.Left) ($Event.Y-$l.Top))) { Request-WindowDraw }
+        }
+        catch { $view.Failure = $_.Exception.Message; Request-WindowDraw }
+        return $true
+    }
+    if ($m.Terminal) {
+        if ($Event.Action -eq 0) {
+            $g.Mode = 'pending'
+            $g.X = $Event.X; $g.Y = $Event.Y
+            Start-LooperTimer -Milliseconds 500
+        }
+        elseif ($Event.Action -eq 1 -and $g.Mode -eq 'pending') {
+            Stop-LooperTimer
+            $g.Mode = 'done'
+            Show-WorkspaceKeyboard
+        }
+        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1 -or
+            [Math]::Abs($Event.X-$g.X) + [Math]::Abs($Event.Y-$g.Y) -gt $l.CellW) {
+            Stop-LooperTimer
+            $g.Mode = 'done'
+        }
         return $true
     }
     # --- mouse (AINPUT_SOURCE_MOUSE 0x2002): drag selects, right click pastes, wheel scrolls ---
@@ -602,8 +810,7 @@ Register-InputHandler -Handle {
             elseif ($Event.Action -eq 1 -and $g.Mode -in 'pending', 'pending2') {
                 if ($m.HasSelection()) { $m.ClearSelection(); $global:ConsoleDirty = $true }
                 elseif ($m.HitsPrompt(($Event.X-$l.Left),($Event.Y-$l.Top),$l.Width,$l.CellH,$l.Unit)) {
-                    Show-SoftKeyboard
-                    $global:ConsoleKeyboard = $true
+                    Show-WorkspaceKeyboard
                 }
                 $g.LastTapTicks = [DateTime]::UtcNow.Ticks; $g.LastTapX = $Event.X; $g.LastTapY = $Event.Y
             }
@@ -625,7 +832,7 @@ foreach ($f in [IO.Directory]::GetFiles($files)) {
     if ([string]::Equals([IO.Path]::GetFileName($f), 'Profile.ps1', [StringComparison]::OrdinalIgnoreCase)) { $global:PROFILE = $f; break }
 }
 $marker = [IO.Path]::Combine($files, '.profile-running')
-$global:ConsoleTabs.Active.Session.Runspace.SessionStateProxy.SetVariable('PROFILE', $global:PROFILE)
+$global:ConsoleTabs.Active.Session.ProfilePath = $global:PROFILE
 $global:ConsoleTabs.Active.ProfileMarker = $null
 if ([IO.File]::Exists($marker)) {
     [IO.File]::Delete($marker)

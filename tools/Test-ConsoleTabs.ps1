@@ -13,6 +13,7 @@ function Wait-ConsoleTabs {
 try {
     Add-ConsoleTab $tabs
     $a = $tabs.Active
+    if ($a.Session.Runspace) { throw 'Opening an empty tab started a PowerShell worker.' }
     $a.Model.EditorInsert('draft')
     Add-ConsoleTab $tabs -ProfilePath 'profile-path'
     $b = $tabs.Active
@@ -64,13 +65,17 @@ try {
         $prefs = $tabs.Settings
         $prefs.Load($file)
         if (!$prefs.Warning) { throw 'Empty preference file accepted' }
+        [IO.File]::WriteAllBytes($file,[byte[]]@(1,125,1,1,1))
+        $prefs.Load($file)
+        if ($prefs.Zoom -ne 125 -or $prefs.Ime) { throw 'Legacy preference migration failed' }
+        $prefs.Ime = $true
         $prefs.Zoom = 130
         $prefs.Highlight = $false
         $prefs.Haptics = $false
         $prefs.Save()
         $reloaded = (New-ConsoleTabs).Settings
         $reloaded.Load($file)
-        if ($reloaded.Zoom -ne 130 -or $reloaded.Highlight -or $reloaded.Haptics -or !$reloaded.Sound -or
+        if (!$reloaded.Ime -or $reloaded.Zoom -ne 130 -or $reloaded.Highlight -or $reloaded.Haptics -or !$reloaded.Sound -or
             $reloaded.Warning) { throw 'Preferences changed on reload' }
         [IO.File]::WriteAllBytes($file,[byte[]]@(1,120,1,2,0))
         $reloaded.Load($file)
@@ -106,6 +111,19 @@ try {
         [IO.File]::Delete($appFile)
         try { Add-ConsoleTab $tabs -Script $files[0]; throw 'Removed app launched' }
         catch { if ($_.Exception.Message -ne 'App is unavailable. Reopen the menu.') { throw } }
+        $canvas = [IO.Path]::Combine($appDir.FullName,'Drawing.canvas.ps1')
+        try {
+            [IO.File]::WriteAllText($canvas,'@{State=@{N=0}; Draw={param($s) $s.N++}; Input={ $true }}')
+            Add-ConsoleTab $tabs -Script ([IO.FileInfo]::new($canvas))
+            $view = $tabs.Active
+            & $view.App.Draw $view.App.State
+            if ($view.Caption -ne 'Drawing' -or $view.Session -or $view.Busy() -or $view.App.State.N -ne 1) {
+                throw 'Canvas tab should handle drawing without a worker.'
+            }
+            [void]$tabs.Close()
+        }
+        finally { [IO.File]::Delete($canvas) }
+        'PASS private Canvas tab activation without a worker'
         'PASS script app discovery, explicit launch, isolation and removal'
     }
     finally {

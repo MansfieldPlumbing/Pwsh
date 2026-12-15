@@ -163,155 +163,206 @@ class ConsoleWidth {
 
 # --- Escape-sequence parser (vt100.net DEC ANSI parser) ---------------------------
 
+enum ConsoleActionKind {
+    Print
+    Execute
+    Csi
+    Escape
+    Osc
+}
 class ConsoleAction {
-    [string] $Kind          # print, execute, csi, esc, osc
+    [ConsoleActionKind] $Kind
     [int] $Code             # scalar for print, control code for execute
     [int[]] $Params = @()
-    [string] $Intermediates = ''
-    [string] $Final = ''
-    [string] $Private = ''
-    [string] $Data = ''
+    [byte[]] $Intermediates = @()
+    [byte] $Final
+    [byte] $Private
+    [int[]] $Data = @()
 }
 
 class ConsoleParser {
     # States: 0 Ground, 1 Escape, 2 EscapeIntermediate, 3 CsiEntry, 4 CsiParam,
     # 5 CsiIntermediate, 6 CsiIgnore, 7 DcsEntry, 8 DcsParam, 9 DcsIntermediate,
-    # 10 DcsPassthrough, 11 DcsIgnore, 12 OscString, 13 SosPmApcString.
+    # 10 DcsPassthrough, 11 DcsIgnore, 12 OscString, 13 SosPmApcString, 14 OscEscape.
     hidden [int] $State = 0
-    hidden [string] $Intermediates = ''
+    hidden [System.Collections.Generic.List[byte]] $Intermediates = [System.Collections.Generic.List[byte]]::new()
     hidden [System.Collections.Generic.List[int]] $Params = [System.Collections.Generic.List[int]]::new()
-    hidden [string] $ParamText = ''
-    hidden [string] $PrivateMarker = ''
-    hidden [System.Text.StringBuilder] $Osc = [System.Text.StringBuilder]::new()
+    hidden [int] $ParamValue
+    hidden [bool] $HasParam
+    hidden [byte] $PrivateMarker
+    hidden [System.Collections.Generic.List[int]] $Osc = [System.Collections.Generic.List[int]]::new()
 
-    hidden [void] Clear() { $this.Intermediates = ''; $this.Params.Clear(); $this.ParamText = ''; $this.PrivateMarker = '' }
+    hidden [void] Clear() {
+        $this.Intermediates.Clear()
+        $this.Params.Clear()
+        $this.ParamValue = 0
+        $this.HasParam = $false
+        $this.PrivateMarker = 0
+    }
+    # A PTY can split an unterminated sequence over arbitrarily many reads.
+    hidden [void] AddIntermediate([int] $code) {
+        if ($this.Intermediates.Count -lt 4) { $this.Intermediates.Add([byte]$code) }
+    }
+    hidden [void] AddDigit([int] $code) {
+        $this.ParamValue = [Math]::Min($this.ParamValue * 10 + $code - 48, 16383)
+        $this.HasParam = $true
+    }
     hidden [void] PushParam() {
-        if ($this.ParamText.Length -eq 0) { $this.Params.Add(0) }
-        else { $v = 0; if (-not [int]::TryParse($this.ParamText, [ref]$v)) { $v = 16383 }; $this.Params.Add([Math]::Min($v, 16383)) }
-        $this.ParamText = ''
+        if ($this.Params.Count -lt 64) { $this.Params.Add($this.ParamValue) }
+        $this.ParamValue = 0
+        $this.HasParam = $false
     }
     static [bool] IsC0([int] $c) { return ($c -le 0x17) -or $c -eq 0x19 -or ($c -ge 0x1c -and $c -le 0x1f) }
-    static [ConsoleAction] Execute([int] $c) { $a = [ConsoleAction]::new(); $a.Kind = 'execute'; $a.Code = $c; return $a }
+    static [ConsoleAction] Execute([int] $c) { $a = [ConsoleAction]::new(); $a.Kind = [ConsoleActionKind]::Execute; $a.Code = $c; return $a }
     hidden [ConsoleAction] Csi([int] $final) {
-        $a = [ConsoleAction]::new(); $a.Kind = 'csi'; $a.Params = $this.Params.ToArray()
-        $a.Intermediates = $this.Intermediates; $a.Final = [char]$final; $a.Private = $this.PrivateMarker
+        $a = [ConsoleAction]::new(); $a.Kind = [ConsoleActionKind]::Csi; $a.Params = $this.Params.ToArray()
+        $a.Intermediates = $this.Intermediates.ToArray(); $a.Final = [byte]$final; $a.Private = $this.PrivateMarker
         return $a
     }
 
-    # Feeds text and returns the actions, in order.
+    hidden [System.Text.Decoder] $Utf8 = [System.Text.Encoding]::UTF8.GetDecoder()
+
     [System.Collections.Generic.List[ConsoleAction]] Feed([string] $text) {
         $out = [System.Collections.Generic.List[ConsoleAction]]::new()
-        foreach ($rune in $text.EnumerateRunes()) {
-            $c = $rune.Value
-            # Transitions from any state.
-            if ($c -eq 0x18 -or $c -eq 0x1a) { $out.Add([ConsoleParser]::Execute($c)); $this.State = 0; continue }
-            if ($c -eq 0x1b) { $this.Clear(); $this.State = 1; continue }
-            if ($c -eq 0x9b) { $this.Clear(); $this.State = 3; continue }
-            if ($c -eq 0x9d) { [void]$this.Osc.Clear(); $this.State = 12; continue }
-            if ($c -eq 0x90) { $this.Clear(); $this.State = 7; continue }
-            if ($c -eq 0x98 -or $c -eq 0x9e -or $c -eq 0x9f) { $this.State = 13; continue }
-            if ($c -eq 0x9c) {
-                if ($this.State -eq 12) { $a = [ConsoleAction]::new(); $a.Kind = 'osc'; $a.Data = $this.Osc.ToString(); $out.Add($a) }
-                $this.State = 0; continue
+        foreach ($rune in $text.EnumerateRunes()) { $this.Consume($rune.Value, $out) }
+        return $out
+    }
+
+    [System.Collections.Generic.List[ConsoleAction]] Feed([byte[]] $bytes, [int] $count, [bool] $flush) {
+        if ($count -lt 0 -or $count -gt $bytes.Length) { throw [ArgumentOutOfRangeException]::new('count') }
+        $out = [System.Collections.Generic.List[ConsoleAction]]::new()
+        $chars = [char[]]::new([System.Text.Encoding]::UTF8.GetMaxCharCount($count))
+        $length = $this.Utf8.GetChars($bytes, 0, $count, $chars, 0, $flush)
+        for ($i = 0; $i -lt $length; $i++) {
+            $scalar = [int]$chars[$i]
+            if ([char]::IsHighSurrogate($chars[$i])) {
+                $scalar = [char]::ConvertToUtf32($chars[$i], $chars[$i + 1])
+                $i++
             }
-            if (($c -ge 0x80 -and $c -le 0x8f) -or ($c -ge 0x91 -and $c -le 0x97) -or $c -eq 0x99 -or $c -eq 0x9a) {
-                $out.Add([ConsoleParser]::Execute($c)); $this.State = 0; continue
-            }
-            switch ($this.State) {
-                0 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    else { $a = [ConsoleAction]::new(); $a.Kind = 'print'; $a.Code = $c; $out.Add($a) }
-                }
-                1 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -eq 0x7f) { }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c; $this.State = 2 }
-                    elseif ($c -eq 0x5b) { $this.Clear(); $this.State = 3 }
-                    elseif ($c -eq 0x5d) { [void]$this.Osc.Clear(); $this.State = 12 }
-                    elseif ($c -eq 0x50) { $this.Clear(); $this.State = 7 }
-                    elseif ($c -eq 0x58 -or $c -eq 0x5e -or $c -eq 0x5f) { $this.State = 13 }
-                    elseif ($c -eq 0x5c) { $this.State = 0 }
-                    elseif ($c -ge 0x30 -and $c -le 0x7e) {
-                        $a = [ConsoleAction]::new(); $a.Kind = 'esc'; $a.Intermediates = $this.Intermediates; $a.Final = [char]$c; $out.Add($a); $this.State = 0
-                    }
-                    else { $this.State = 0 }
-                }
-                2 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -eq 0x7f) { }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c }
-                    elseif ($c -ge 0x30 -and $c -le 0x7e) {
-                        $a = [ConsoleAction]::new(); $a.Kind = 'esc'; $a.Intermediates = $this.Intermediates; $a.Final = [char]$c; $out.Add($a); $this.State = 0
-                    }
-                    else { $this.State = 0 }
-                }
-                3 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -eq 0x7f) { }
-                    elseif ($c -ge 0x30 -and $c -le 0x39) { $this.ParamText += [char]$c; $this.State = 4 }
-                    elseif ($c -eq 0x3b) { $this.PushParam(); $this.State = 4 }
-                    elseif ($c -ge 0x3c -and $c -le 0x3f) { $this.PrivateMarker = [char]$c; $this.State = 4 }
-                    elseif ($c -eq 0x3a) { $this.State = 6 }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c; $this.State = 5 }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.Params.Clear(); $out.Add($this.Csi($c)); $this.State = 0 }
-                    else { $this.State = 0 }
-                }
-                4 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -eq 0x7f) { }
-                    elseif ($c -ge 0x30 -and $c -le 0x39) { $this.ParamText += [char]$c }
-                    elseif ($c -eq 0x3b) { $this.PushParam() }
-                    elseif ($c -eq 0x3a -or ($c -ge 0x3c -and $c -le 0x3f)) { $this.State = 6 }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) {
-                        if ($this.ParamText.Length -gt 0 -or $this.Params.Count -gt 0) { $this.PushParam() }
-                        $this.Intermediates += [char]$c; $this.State = 5
-                    }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) {
-                        if ($this.ParamText.Length -gt 0 -or $this.Params.Count -gt 0) { $this.PushParam() }
-                        $out.Add($this.Csi($c)); $this.State = 0
-                    }
-                    else { $this.State = 0 }
-                }
-                5 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -eq 0x7f) { }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c }
-                    elseif ($c -ge 0x30 -and $c -le 0x3f) { $this.State = 6 }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $out.Add($this.Csi($c)); $this.State = 0 }
-                    else { $this.State = 0 }
-                }
-                6 {
-                    if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 0 }
-                }
-                7 {
-                    if ($c -ge 0x30 -and $c -le 0x39) { $this.ParamText += [char]$c; $this.State = 8 }
-                    elseif ($c -eq 0x3b) { $this.PushParam(); $this.State = 8 }
-                    elseif ($c -ge 0x3c -and $c -le 0x3f) { $this.PrivateMarker = [char]$c; $this.State = 8 }
-                    elseif ($c -eq 0x3a) { $this.State = 11 }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c; $this.State = 9 }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
-                }
-                8 {
-                    if ($c -ge 0x30 -and $c -le 0x39) { $this.ParamText += [char]$c }
-                    elseif ($c -eq 0x3b) { $this.PushParam() }
-                    elseif ($c -eq 0x3a -or ($c -ge 0x3c -and $c -le 0x3f)) { $this.State = 11 }
-                    elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c; $this.State = 9 }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
-                }
-                9 {
-                    if ($c -ge 0x20 -and $c -le 0x2f) { $this.Intermediates += [char]$c }
-                    elseif ($c -ge 0x30 -and $c -le 0x3f) { $this.State = 11 }
-                    elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
-                }
-                12 {
-                    if ($c -eq 0x07) { $a = [ConsoleAction]::new(); $a.Kind = 'osc'; $a.Data = $this.Osc.ToString(); $out.Add($a); $this.State = 0 }
-                    elseif ($c -ge 0x20) { [void]$this.Osc.Append($rune.ToString()) }
-                }
-                # 10 DcsPassthrough, 11 DcsIgnore, 13 SosPmApcString: consumed until ST, ESC, CAN or SUB.
-            }
+            $this.Consume($scalar, $out)
         }
         return $out
+    }
+
+    hidden [void] EndOsc([System.Collections.Generic.List[ConsoleAction]] $out) {
+        $action = [ConsoleAction]::new()
+        $action.Kind = [ConsoleActionKind]::Osc
+        $action.Data = $this.Osc.ToArray()
+        $out.Add($action)
+        $this.Osc.Clear()
+        $this.State = 0
+    }
+
+    hidden [void] Consume([int] $c, [System.Collections.Generic.List[ConsoleAction]] $out) {
+        if ($this.State -eq 14) {
+            if ($c -eq 0x5c) { $this.EndOsc($out); return }
+            $this.Osc.Clear()
+            $this.State = 1
+        }
+        if ($this.State -eq 12 -and $c -eq 0x1b) { $this.State = 14; return }
+        if ($c -eq 0x7f) { return }
+        # Transitions from any state.
+        if ($c -eq 0x18 -or $c -eq 0x1a) { $out.Add([ConsoleParser]::Execute($c)); $this.State = 0; return }
+        if ($c -eq 0x1b) { $this.Clear(); $this.State = 1; return }
+        if ($c -eq 0x9b) { $this.Clear(); $this.State = 3; return }
+        if ($c -eq 0x9d) { [void]$this.Osc.Clear(); $this.State = 12; return }
+        if ($c -eq 0x90) { $this.Clear(); $this.State = 7; return }
+        if ($c -eq 0x98 -or $c -eq 0x9e -or $c -eq 0x9f) { $this.State = 13; return }
+        if ($c -eq 0x9c) {
+            if ($this.State -eq 12) { $this.EndOsc($out) }
+            $this.State = 0; return
+        }
+        if (($c -ge 0x80 -and $c -le 0x8f) -or ($c -ge 0x91 -and $c -le 0x97) -or $c -eq 0x99 -or $c -eq 0x9a) {
+            $out.Add([ConsoleParser]::Execute($c)); $this.State = 0; return
+        }
+        switch ($this.State) {
+            0 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                else { $a = [ConsoleAction]::new(); $a.Kind = [ConsoleActionKind]::Print; $a.Code = $c; $out.Add($a) }
+            }
+            1 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c); $this.State = 2 }
+                elseif ($c -eq 0x5b) { $this.Clear(); $this.State = 3 }
+                elseif ($c -eq 0x5d) { [void]$this.Osc.Clear(); $this.State = 12 }
+                elseif ($c -eq 0x50) { $this.Clear(); $this.State = 7 }
+                elseif ($c -eq 0x58 -or $c -eq 0x5e -or $c -eq 0x5f) { $this.State = 13 }
+                elseif ($c -eq 0x5c) { $this.State = 0 }
+                elseif ($c -ge 0x30 -and $c -le 0x7e) {
+                    $a = [ConsoleAction]::new(); $a.Kind = [ConsoleActionKind]::Escape; $a.Intermediates = $this.Intermediates.ToArray(); $a.Final = [byte]$c; $out.Add($a); $this.State = 0
+                }
+                else { $this.State = 0 }
+            }
+            2 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c) }
+                elseif ($c -ge 0x30 -and $c -le 0x7e) {
+                    $a = [ConsoleAction]::new(); $a.Kind = [ConsoleActionKind]::Escape; $a.Intermediates = $this.Intermediates.ToArray(); $a.Final = [byte]$c; $out.Add($a); $this.State = 0
+                }
+                else { $this.State = 0 }
+            }
+            3 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x30 -and $c -le 0x39) { $this.AddDigit($c); $this.State = 4 }
+                elseif ($c -eq 0x3b) { $this.PushParam(); $this.State = 4 }
+                elseif ($c -ge 0x3c -and $c -le 0x3f) { $this.PrivateMarker = [byte]$c; $this.State = 4 }
+                elseif ($c -eq 0x3a) { $this.State = 6 }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c); $this.State = 5 }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.Params.Clear(); $out.Add($this.Csi($c)); $this.State = 0 }
+                else { $this.State = 0 }
+            }
+            4 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x30 -and $c -le 0x39) { $this.AddDigit($c) }
+                elseif ($c -eq 0x3b) { $this.PushParam() }
+                elseif ($c -eq 0x3a -or ($c -ge 0x3c -and $c -le 0x3f)) { $this.State = 6 }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) {
+                    if ($this.HasParam -or $this.Params.Count -gt 0) { $this.PushParam() }
+                    $this.AddIntermediate($c); $this.State = 5
+                }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) {
+                    if ($this.HasParam -or $this.Params.Count -gt 0) { $this.PushParam() }
+                    $out.Add($this.Csi($c)); $this.State = 0
+                }
+                else { $this.State = 0 }
+            }
+            5 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c) }
+                elseif ($c -ge 0x30 -and $c -le 0x3f) { $this.State = 6 }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $out.Add($this.Csi($c)); $this.State = 0 }
+                else { $this.State = 0 }
+            }
+            6 {
+                if ([ConsoleParser]::IsC0($c)) { $out.Add([ConsoleParser]::Execute($c)) }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 0 }
+            }
+            7 {
+                if ($c -ge 0x30 -and $c -le 0x39) { $this.AddDigit($c); $this.State = 8 }
+                elseif ($c -eq 0x3b) { $this.PushParam(); $this.State = 8 }
+                elseif ($c -ge 0x3c -and $c -le 0x3f) { $this.PrivateMarker = [byte]$c; $this.State = 8 }
+                elseif ($c -eq 0x3a) { $this.State = 11 }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c); $this.State = 9 }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
+            }
+            8 {
+                if ($c -ge 0x30 -and $c -le 0x39) { $this.AddDigit($c) }
+                elseif ($c -eq 0x3b) { $this.PushParam() }
+                elseif ($c -eq 0x3a -or ($c -ge 0x3c -and $c -le 0x3f)) { $this.State = 11 }
+                elseif ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c); $this.State = 9 }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
+            }
+            9 {
+                if ($c -ge 0x20 -and $c -le 0x2f) { $this.AddIntermediate($c) }
+                elseif ($c -ge 0x30 -and $c -le 0x3f) { $this.State = 11 }
+                elseif ($c -ge 0x40 -and $c -le 0x7e) { $this.State = 10 }
+            }
+            12 {
+                if ($c -eq 0x07) { $this.EndOsc($out) }
+                elseif ($c -ge 0x20 -and $this.Osc.Count -lt 4096) { $this.Osc.Add($c) }
+            }
+            # 10 DcsPassthrough, 11 DcsIgnore, 13 SosPmApcString: consumed until ST, ESC, CAN or SUB.
+        }
     }
 }
 
@@ -385,7 +436,309 @@ class ConsoleEntry {
     }
 }
 
+# Unlike transcript entries, a terminal addresses cells in a fixed viewport.
+# Keep packed frames in the same format as Compose and ConsoleDiff.
+class ConsoleTerminal {
+    hidden [ConsoleParser] $Parser = [ConsoleParser]::new()
+    hidden [ConsoleStyle] $Style = [ConsoleStyle]::new()
+    hidden [int[]] $Grid
+    hidden [ConsoleTerminal] $Primary
+    hidden [int] $Cols
+    hidden [int] $Rows
+    hidden [int] $Top
+    hidden [int] $Bottom
+    hidden [int] $X
+    hidden [int] $Y
+    hidden [int] $SavedX
+    hidden [int] $SavedY
+    hidden [bool] $PendingWrap
+    hidden [bool] $Wrap = $true
+    hidden [bool] $Visible = $true
+    hidden [bool] $ApplicationCursor
+    hidden [bool] $Bracketed
+
+    ConsoleTerminal([int] $width, [int] $height) { $this.Resize($width, $height) }
+
+    hidden [void] Move([int] $column, [int] $row) {
+        $this.PendingWrap = $false
+        $this.X = [Math]::Clamp($column, 0, $this.Cols - 1)
+        $this.Y = [Math]::Clamp($row, 0, $this.Rows - 1)
+    }
+
+    [void] Resize([int] $width, [int] $height) {
+        if ($null -ne $this.Primary) { $this.Primary.Resize($width, $height) }
+        $old = $this.Grid
+        $this.Grid = [int[]]::new(3 * $width * $height)
+        $this.Blank(0, $width * $height)
+        # When the keyboard opens, keep the cursor in view.
+        $skip = [Math]::Max(0, $this.Y + 1 - $height)
+        $keep = [Math]::Min($width, $this.Cols)
+        for ($row = 0; $row -lt [Math]::Min($height, $this.Rows - $skip); $row++) {
+            $offset = $row * $width
+            [Array]::Copy($old, ($row + $skip) * $this.Cols * 3, $this.Grid, $offset * 3, $keep * 3)
+            if ($this.CellWidth($offset + $keep - 1) -eq 2) { $this.Blank($offset + $keep - 1, 1) }
+        }
+        $this.Cols = $width
+        $this.Rows = $height
+        $this.Top = 0
+        $this.Bottom = $height - 1
+        $this.Move($this.X, $this.Y - $skip)
+    }
+
+    hidden [int] CellWidth([int] $index) { return ($this.Grid[$index * 3] -shr 21) -band 3 }
+
+    hidden [void] Blank([int] $start, [int] $count) {
+        if ($count -le 0) { return }
+        $bg = [ConsoleCells]::ColorWord($this.Style.Bg, $this.Style.BgMode)
+        for ($i = $start * 3; $i -lt 3 * ($start + $count); $i += 3) {
+            $this.Grid[$i] = 1 -shl 21
+            $this.Grid[$i+1] = 0
+            $this.Grid[$i+2] = $bg
+        }
+    }
+
+    hidden [void] Erase([int] $start, [int] $count) {
+        if ($this.CellWidth($start) -eq 0) { $start--; $count++ }
+        if ($this.CellWidth($start + $count - 1) -eq 2) { $count++ }
+        $this.Blank($start, $count)
+    }
+
+    # Scroll a whole number of lines. Positive moves text towards the top.
+    hidden [void] Scroll([int] $first, [int] $delta) {
+        $size = ($this.Bottom - $first + 1) * $this.Cols
+        $n = [Math]::Min($size, [Math]::Abs($delta) * $this.Cols)
+        $offset = $first * $this.Cols
+        if ($delta -gt 0) {
+            [Array]::Copy($this.Grid, 3 * ($offset + $n), $this.Grid, 3 * $offset, 3 * ($size - $n))
+            $this.Blank($offset + $size - $n, $n)
+        } else {
+            [Array]::Copy($this.Grid, 3 * $offset, $this.Grid, 3 * ($offset + $n), 3 * ($size - $n))
+            $this.Blank($offset, $n)
+        }
+    }
+
+    hidden [void] Index([int] $delta) {
+        if (($delta -gt 0 -and $this.Y -eq $this.Bottom) -or ($delta -lt 0 -and $this.Y -eq $this.Top)) {
+            $this.Scroll($this.Top, $delta)
+            $this.PendingWrap = $false
+        } else { $this.Move($this.X, $this.Y + $delta) }
+    }
+
+    hidden [void] Print([int] $scalar) {
+        $w = if ($scalar -lt 128) { 1 } else { [ConsoleWidth]::Of($scalar) }
+        if ($w -eq 0 -or $w -gt $this.Cols) { return }
+        if ($this.PendingWrap -or $this.X + $w -gt $this.Cols) {
+            if (!$this.Wrap) { return }
+            $this.X = 0
+            $this.Index(1)
+        }
+        $i = $this.Y * $this.Cols + $this.X
+        if ($this.CellWidth($i) -eq 0) { $this.Blank($i - 1, 1) }
+        if ($this.CellWidth($i + $w - 1) -eq 2) { $this.Blank($i + $w, 1) }
+        [ConsoleCells]::Put($this.Grid, $i, $scalar, $w, $this.Style)
+        if ($w -eq 2) { [ConsoleCells]::Put($this.Grid, $i + 1, 0, 0, $this.Style) }
+        $this.X += $w
+        if ($this.X -eq $this.Cols) { $this.X--; $this.PendingWrap = $this.Wrap }
+    }
+
+    hidden [void] Mode([int] $number, [bool] $on) {
+        switch ($number) {
+            1 { $this.ApplicationCursor = $on }
+            7 { $this.Wrap = $on; $this.PendingWrap = $false }
+            25 { $this.Visible = $on }
+            2004 { $this.Bracketed = $on }
+            1049 {
+                if ($on -and $null -eq $this.Primary) {
+                    $this.Primary = [ConsoleTerminal]::new($this.Cols, $this.Rows)
+                    $this.Primary.Grid = $this.Grid
+                    $this.Primary.Style = $this.Style
+                    $this.Primary.Move($this.X, $this.Y)
+                    $this.Style = [ConsoleStyle]::new()
+                    $this.Grid = [int[]]::new($this.Grid.Length)
+                    $this.Blank(0, $this.Cols * $this.Rows)
+                    $this.Move(0, 0)
+                } elseif (!$on -and $null -ne $this.Primary) {
+                    $this.Grid = $this.Primary.Grid
+                    $this.Style = $this.Primary.Style
+                    $this.Move($this.Primary.X, $this.Primary.Y)
+                    $this.Primary = $null
+                }
+                $this.Top = 0
+                $this.Bottom = $this.Rows - 1
+            }
+        }
+    }
+
+    hidden [string] Csi([ConsoleAction] $a) {
+        if ($a.Intermediates.Length) { return '' }
+        $final = [string][char]$a.Final
+        if ($a.Private -eq 63 -and $final -cin 'h','l') {
+            foreach ($mode in $a.Params) { $this.Mode($mode, $final -ceq 'h') }
+            return ''
+        }
+        if ($a.Private) { return '' }
+        $p = if ($a.Params.Length) { $a.Params[0] } else { 0 }
+        $q = if ($a.Params.Length -gt 1) { $a.Params[1] } else { 0 }
+        $n = [Math]::Max(1, $p)
+        $start = $this.Y * $this.Cols
+        $i = $start + $this.X
+        switch -CaseSensitive ($final) {
+            'm' { $this.Style = [ConsoleSgr]::Apply($this.Style, $a.Params); return '' }
+            'n' {
+                if ($p -eq 6) { return "`e[$($this.Y + 1);$($this.X + 1)R" }
+                if ($p -eq 5) { return "`e[0n" }
+                return ''
+            }
+            't' { if ($p -eq 18) { return "`e[8;$($this.Rows);$($this.Cols)t" } }
+            'c' { if (!$p) { return "`e[?1;2c" } }
+            'A' { $this.Move($this.X, $this.Y - $n) }
+            'B' { $this.Move($this.X, $this.Y + $n) }
+            'C' { $this.Move($this.X + $n, $this.Y) }
+            'D' { $this.Move($this.X - $n, $this.Y) }
+            'E' { $this.Move(0, $this.Y + $n) }
+            'F' { $this.Move(0, $this.Y - $n) }
+            'G' { $this.Move($n - 1, $this.Y) }
+            'd' { $this.Move($this.X, $n - 1) }
+            'H' { $this.Move($q - 1, $n - 1) }
+            'f' { $this.Move($q - 1, $n - 1) }
+            's' { $this.SavedX = $this.X; $this.SavedY = $this.Y }
+            'u' { $this.Move($this.SavedX, $this.SavedY) }
+            'K' {
+                switch ($p) {
+                    0 { $this.Erase($i, $this.Cols - $this.X) }
+                    1 { $this.Erase($start, $this.X + 1) }
+                    2 { $this.Erase($start, $this.Cols) }
+                }
+            }
+            'J' {
+                switch ($p) {
+                    0 { $this.Erase($i, $this.Rows * $this.Cols - $i) }
+                    1 { $this.Erase(0, $i + 1) }
+                    2 { $this.Blank(0, $this.Rows * $this.Cols) }
+                }
+            }
+            'X' { $this.Erase($i, [Math]::Min($n, $this.Cols - $this.X)) }
+            'r' {
+                if (!$q) { $q = $this.Rows }
+                if ($n -lt $q -and $q -le $this.Rows) {
+                    $this.Top = $n - 1
+                    $this.Bottom = $q - 1
+                    $this.Move(0, 0)
+                }
+            }
+            'S' { $this.Scroll($this.Top, $n) }
+            'T' { $this.Scroll($this.Top, -$n) }
+            'L' { if ($this.Y -ge $this.Top -and $this.Y -le $this.Bottom) { $this.Scroll($this.Y, -$n) } }
+            'M' { if ($this.Y -ge $this.Top -and $this.Y -le $this.Bottom) { $this.Scroll($this.Y, $n) } }
+            { $_ -cin '@','P' } {
+                $count = [Math]::Min($n, $this.Cols - $this.X)
+                $words = 3 * ($this.Cols - $this.X - $count)
+                if ($this.CellWidth($i) -eq 0) { $this.Erase($i, 1) }
+                if ($final -ceq '@') {
+                    [Array]::Copy($this.Grid, 3*$i, $this.Grid, 3*($i+$count), $words)
+                    $this.Blank($i, $count)
+                    $last = $start + $this.Cols - 1
+                    if ($this.CellWidth($last) -eq 2) { $this.Blank($last, 1) }
+                } else {
+                    $this.Erase($i, $count)
+                    [Array]::Copy($this.Grid, 3*($i+$count), $this.Grid, 3*$i, $words)
+                    $this.Blank($start + $this.Cols - $count, $count)
+                }
+            }
+        }
+        $this.PendingWrap = $false
+        return ''
+    }
+
+    [string] Feed([string] $text) {
+        $reply = [Text.StringBuilder]::new()
+        foreach ($a in $this.Parser.Feed($text)) {
+            switch ($a.Kind) {
+                'Print' { $this.Print($a.Code) }
+                'Execute' {
+                    switch ($a.Code) {
+                        8 { $this.Move($this.X - 1, $this.Y) }
+                        9 { $this.Move(($this.X -bor 7) + 1, $this.Y) }
+                        { $_ -in 10,11,12 } { $this.Index(1) }
+                        13 { $this.Move(0, $this.Y) }
+                    }
+                }
+                'Csi' { [void]$reply.Append($this.Csi($a)) }
+                'Osc' {
+                    # Reply only to default color queries. No host or clipboard access.
+                    if ($a.Data.Length -eq 4) {
+                        $query = [ConsoleModel]::Text($a.Data)
+                        if ($query -ceq '10;?' -or $query -ceq '11;?') {
+                            $rgb = [ConsoleCells]::Resolve(0, 0, $query -ceq '10;?')
+                            $color = '{0:x4}/{1:x4}/{2:x4}' -f (($rgb -shr 16) * 257), ((($rgb -shr 8) -band 255) * 257), (($rgb -band 255) * 257)
+                            [void]$reply.Append("`e]$($query.Substring(0, 2));rgb:$color`e\")
+                        }
+                    }
+                }
+                'Escape' {
+                    if (!$a.Intermediates.Length) {
+                        switch -CaseSensitive ([char]$a.Final) {
+                            '7' { $this.SavedX = $this.X; $this.SavedY = $this.Y }
+                            '8' { $this.Move($this.SavedX, $this.SavedY) }
+                            'D' { $this.Index(1) }
+                            'E' { $this.X = 0; $this.Index(1) }
+                            'M' { $this.Index(-1) }
+                        }
+                    }
+                }
+            }
+        }
+        return $reply.ToString()
+    }
+
+    [hashtable] Compose([int[]] $target) {
+        $this.Grid.CopyTo($target, 0)
+        if ($this.Visible) {
+            $i = $this.Y * $this.Cols + $this.X
+            if ($this.CellWidth($i) -eq 0) { $i-- }
+            $target[3*$i] = $target[3*$i] -bxor (8 -shl 23)
+            if ($this.CellWidth($i) -eq 2) { $target[3*$i+3] = $target[3*$i+3] -bxor (8 -shl 23) }
+        }
+        return @{ Col = $this.X; Row = $this.Y; Visible = $this.Visible }
+    }
+
+    [string] Paste([string] $text) {
+        if ($this.Bracketed) { return "`e[200~" + $text.Replace("`e",'').Replace("`u{9b}",'') + "`e[201~" }
+        return $text
+    }
+
+    # AKEYCODE and AMETA values from Android input events.
+    [string] Key([int] $keyCode, [int] $unicode, [int] $metaState) {
+        $shift = $metaState -band 1
+        $alt = $metaState -band 2
+        $ctrl = ($metaState -band 0x1000) -shr 10
+        $modifier = 1 + $shift + $alt + $ctrl
+        $special = @{19='A';20='B';21='D';22='C';122='H';123='F';92='5~';93='6~';112='3~';124='2~'}
+        if ($special.ContainsKey($keyCode)) {
+            $suffix = $special[$keyCode]
+            if ($suffix.EndsWith('~')) {
+                if ($modifier -gt 1) { return "`e[$($suffix[0]);$modifier~" }
+            } elseif ($modifier -gt 1) { return "`e[1;$modifier$suffix" }
+            elseif ($this.ApplicationCursor) { return "`eO$suffix" }
+            return "`e[$suffix"
+        }
+        $prefix = if ($alt) { "`e" } else { '' }
+        switch ($keyCode) {
+            111 { return "`e" }
+            67 { return $prefix + "`u{7f}" }
+            61 { if ($shift) { return "`e[Z" }; return "`t" }
+            { $_ -in 66,160 } { return $prefix + "`r" }
+        }
+        if ($ctrl -and $keyCode -ge 29 -and $keyCode -le 54) { return $prefix + [char]($keyCode - 28) }
+        if ($ctrl -and $keyCode -eq 62) { return $prefix + [char]0 }
+        if ($unicode -gt 0 -and [Text.Rune]::IsValid($unicode)) { return $prefix + [char]::ConvertFromUtf32($unicode) }
+        return ''
+    }
+}
+
 class ConsoleModel {
+    [ConsoleTerminal] $Terminal
+    [void] StartTerminal() { $this.Terminal = [ConsoleTerminal]::new($this.Cols, $this.Rows) }
     hidden [hashtable] $Completion
     hidden [int] $Cols
     hidden [int] $Rows
@@ -454,7 +807,7 @@ class ConsoleModel {
         foreach ($a in $parser.Feed($text)) {
             $line = $entry.Lines[$entry.Lines.Count - 1]
             switch ($a.Kind) {
-                'csi' { if ($a.Final -ceq 'm' -and $a.Private -eq '' -and $a.Intermediates -eq '') { $style = [ConsoleSgr]::Apply($style, $a.Params) } }
+                'csi' { if ($a.Final -eq 0x6d -and $a.Private -eq 0 -and $a.Intermediates.Length -eq 0) { $style = [ConsoleSgr]::Apply($style, $a.Params) } }
                 'execute' {
                     switch ($a.Code) {
                         10 { $entry.Lines.Add([System.Collections.Generic.List[ConsoleCell]]::new()); $this.WriteCol = 0 }   # LF; CR before it already set column 0
@@ -523,6 +876,7 @@ class ConsoleModel {
     [void] Scroll([int] $deltaRows) { $this.ScrollOffset = [Math]::Max(0, $this.ScrollOffset - $deltaRows) }
     [void] Resize([int] $cols, [int] $rows) {
         $this.Cols = [Math]::Max(1, $cols); $this.Rows = [Math]::Max(1, $rows)
+        if ($null -ne $this.Terminal) { $this.Terminal.Resize($this.Cols, $this.Rows) }
         foreach ($e in $this.Entries) { $e.CachedRows = $null }
     }
 
@@ -578,6 +932,7 @@ class ConsoleModel {
     # Composes the visible frame into $target (cols * rows * 3 words) and
     # returns the cursor as @{ Col; Row; Visible }.
     [hashtable] Compose([int[]] $target) {
+        if ($null -ne $this.Terminal) { return $this.Terminal.Compose($target) }
         $nc = $this.Cols; $nr = $this.Rows
         $all = [System.Collections.Generic.List[ConsoleCell[]]]::new()
         $meta = [System.Collections.Generic.List[int[]]]::new()

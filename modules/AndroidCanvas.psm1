@@ -372,8 +372,14 @@ function Get-JavaField {
 }
 
 function New-JavaString([string] $Text) {
-    $s = Invoke-WithUtf8 $Text { param($t) $script:Jni.NewStringUTF.Invoke($script:JniEnv, $t) }
-    Assert-NoJavaException 'NewStringUTF'; [IntPtr]$s
+    # JNI modified UTF-8 differs from UTF-8 for NUL and supplementary characters.
+    $chars = $Interop::StringToCoTaskMemUni($Text)
+    try {
+        $s = $script:Jni.NewString.Invoke($script:JniEnv, $chars, $Text.Length)
+        Assert-NoJavaException 'NewString'
+        return [IntPtr]$s
+    }
+    finally { $Interop::FreeCoTaskMem($chars) }
 }
 
 function Remove-JavaLocalRef([IntPtr] $Ref) { if ($Ref -ne [IntPtr]::Zero) { $script:Jni.DeleteLocalRef.Invoke($script:JniEnv, $Ref) } }
@@ -434,7 +440,7 @@ function Initialize-AndroidCanvas {
         GetStaticFieldID = Get-JniFunction GetStaticFieldID $I @($I, $I, $I)
         GetStaticObjectField = Get-JniFunction GetStaticObjectField $I @($I, $I)
         GetStaticIntField = Get-JniFunction GetStaticIntField ([int]) @($I, $I)
-        NewStringUTF = Get-JniFunction NewStringUTF $I @($I)
+        NewString = Get-JniFunction NewString $I @($I, [int])
         NewObjectA = Get-JniFunction NewObjectA $I @($I, $I, $I)
         CallObjectMethodA = Get-JniFunction CallObjectMethodA $I @($I, $I, $I)
         CallVoidMethodA = Get-JniFunction CallVoidMethodA $v @($I, $I, $I)
@@ -442,8 +448,9 @@ function Initialize-AndroidCanvas {
         CallFloatMethodA = Get-JniFunction CallFloatMethodA $f @($I, $I, $I)
         CallStaticIntMethodA = Get-JniFunction CallStaticIntMethodA ([int]) @($I, $I, $I)
         GetIntField = Get-JniFunction GetIntField ([int]) @($I, $I)
-        GetStringUTFChars = Get-JniFunction GetStringUTFChars $I @($I, $I)
-        ReleaseStringUTFChars = Get-JniFunction ReleaseStringUTFChars $v @($I, $I)
+        GetStringLength = Get-JniFunction GetStringLength ([int]) @($I)
+        GetStringChars = Get-JniFunction GetStringChars $I @($I, $I)
+        ReleaseStringChars = Get-JniFunction ReleaseStringChars $v @($I, $I)
         CallBooleanMethodA = Get-JniFunction CallBooleanMethodA $b @($I, $I, $I)
         CallStaticObjectMethodA = Get-JniFunction CallStaticObjectMethodA $I @($I, $I, $I)
     }
@@ -803,8 +810,11 @@ function Get-SystemBarInsets {
 
 function ConvertFrom-JavaString([IntPtr] $JString) {
     if ($JString -eq [IntPtr]::Zero) { return '' }
-    $chars = $script:Jni.GetStringUTFChars.Invoke($script:JniEnv, $JString, [IntPtr]::Zero); Assert-NoJavaException 'GetStringUTFChars'
-    try { $Interop::PtrToStringUTF8($chars) } finally { $script:Jni.ReleaseStringUTFChars.Invoke($script:JniEnv, $JString, $chars) }
+    $length = $script:Jni.GetStringLength.Invoke($script:JniEnv, $JString)
+    $chars = $script:Jni.GetStringChars.Invoke($script:JniEnv, $JString, [IntPtr]::Zero)
+    Assert-NoJavaException 'GetStringChars'
+    try { $Interop::PtrToStringUni($chars,$length) }
+    finally { $script:Jni.ReleaseStringChars.Invoke($script:JniEnv, $JString, $chars) }
 }
 
 function Initialize-ClipboardIds {
@@ -1056,17 +1066,120 @@ function Get-KeyUnicode {
     [int](Invoke-JavaCall $script:Jni.CallIntMethodA $k.Maps[$DeviceId] $k.Get @([int]$KeyCode, [int]$MetaState))
 }
 
+function Join-AndroidDeadKey([int] $Accent, [int] $Scalar) {
+    $k = $script:KeyIds
+    if (!$k.Dead) { $k.Dead = Get-JavaMethod $k.Class 'getDeadChar' '(II)I' -Static }
+    $combined = Invoke-JavaCall $script:Jni.CallStaticIntMethodA $k.Class $k.Dead @($Accent,$Scalar)
+    if ($combined) { return [char]::ConvertFromUtf32($combined) }
+    return [char]::ConvertFromUtf32($Accent) + [char]::ConvertFromUtf32($Scalar)
+}
+
+# A real EditText supplies Android's InputConnection. The workspace still
+# paints the editor. Keep preedit out of the command and PTY until committed.
+function Open-AndroidEditor {
+    if (!$script:EditorIds) {
+        $edit = Get-JavaClass 'android/widget/EditText'
+        $params = Get-JavaClass 'android/view/ViewGroup$LayoutParams'
+        $connection = Get-JavaClass 'android/view/inputmethod/BaseInputConnection'
+        $script:EditorIds = @{
+            Edit = $edit
+            Create = Get-JavaMethod $edit '<init>' '(Landroid/content/Context;)V'
+            Params = $params
+            Size = Get-JavaMethod $params '<init>' '(II)V'
+            Add = Get-JavaMethod (Get-JavaClass 'android/app/Activity') 'addContentView' '(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V'
+            Parent = Get-JavaMethod $edit 'getParent' '()Landroid/view/ViewParent;'
+            Remove = Get-JavaMethod (Get-JavaClass 'android/view/ViewGroup') 'removeView' '(Landroid/view/View;)V'
+            Focus = Get-JavaMethod $edit 'requestFocus' '()Z'
+            Alpha = Get-JavaMethod $edit 'setAlpha' '(F)V'
+            Save = Get-JavaMethod $edit 'setSaveEnabled' '(Z)V'
+            Input = Get-JavaMethod $edit 'setInputType' '(I)V'
+            Options = Get-JavaMethod $edit 'setImeOptions' '(I)V'
+            Set = Get-JavaMethod $edit 'setText' '(Ljava/lang/CharSequence;)V'
+            Select = Get-JavaMethod $edit 'setSelection' '(I)V'
+            Text = Get-JavaMethod $edit 'getText' '()Landroid/text/Editable;'
+            String = Get-JavaMethod (Get-JavaClass 'java/lang/Object') 'toString' '()Ljava/lang/String;'
+            Connection = $connection
+            Start = Get-JavaMethod $connection 'getComposingSpanStart' '(Landroid/text/Spannable;)I' -Static
+        }
+    }
+    $k = $script:EditorIds
+    if ($k.View) { return }
+    $j = $script:Jni
+    $activity = Get-ActivityObject
+    $local = Invoke-JavaCall $j.NewObjectA $k.Edit $k.Create @($activity)
+    $size = [IntPtr]::Zero
+    try {
+        Invoke-JavaCall $j.CallVoidMethodA $local $k.Alpha @([float]0)
+        Invoke-JavaCall $j.CallVoidMethodA $local $k.Save @($false)
+        Invoke-JavaCall $j.CallVoidMethodA $local $k.Input @(0x20001) # multiline
+        Invoke-JavaCall $j.CallVoidMethodA $local $k.Options @(0x13000001) # no fullscreen, extraction or learning
+        $size = Invoke-JavaCall $j.NewObjectA $k.Params $k.Size @(1,1)
+        Invoke-JavaCall $j.CallVoidMethodA $activity $k.Add @($local,$size)
+        $k.View = $j.NewGlobalRef.Invoke($script:JniEnv,$local)
+        Reset-AndroidEditor
+        if (!(Invoke-JavaCall $j.CallBooleanMethodA $local $k.Focus)) { throw 'Editor did not receive focus.' }
+    }
+    catch { Close-AndroidEditor; throw }
+    finally { Remove-JavaLocalRef $local; Remove-JavaLocalRef $size }
+}
+
+function Reset-AndroidEditor {
+    $k = $script:EditorIds
+    # A zero-width sentinel allows deleteSurroundingText at the left boundary.
+    $seed = New-JavaString "`u{200b}"
+    try {
+        Invoke-JavaCall $script:Jni.CallVoidMethodA $k.View $k.Set @($seed)
+        Invoke-JavaCall $script:Jni.CallVoidMethodA $k.View $k.Select @(1)
+    }
+    finally { Remove-JavaLocalRef $seed }
+}
+
+function Read-AndroidEditor {
+    $k = $script:EditorIds
+    if (!$k.View) { return }
+    $j = $script:Jni
+    $buffer = Invoke-JavaCall $j.CallObjectMethodA $k.View $k.Text
+    $value = [IntPtr]::Zero
+    try {
+        $value = Invoke-JavaCall $j.CallObjectMethodA $buffer $k.String
+        $text = ConvertFrom-JavaString $value
+        $composing = (Invoke-JavaCall $j.CallStaticIntMethodA $k.Connection $k.Start @($buffer)) -ge 0
+        $delete = !$text.StartsWith("`u{200b}",[StringComparison]::Ordinal)
+        if (!$delete) { $text = $text.Substring(1) }
+        if (!$composing -and ($delete -or $text.Length)) { Reset-AndroidEditor }
+        @{ Text=$text; Composing=$composing; Delete=$delete }
+    }
+    finally { Remove-JavaLocalRef $value; Remove-JavaLocalRef $buffer }
+}
+
+function Close-AndroidEditor {
+    $k = $script:EditorIds
+    if (!$k.View) { return }
+    $j = $script:Jni
+    $parent = [IntPtr]::Zero
+    try {
+        $parent = Invoke-JavaCall $j.CallObjectMethodA $k.View $k.Parent
+        if ($parent -ne [IntPtr]::Zero) { Invoke-JavaCall $j.CallVoidMethodA $parent $k.Remove @($k.View) }
+    }
+    finally {
+        Remove-JavaLocalRef $parent
+        $j.DeleteGlobalRef.Invoke($script:JniEnv,$k.View)
+        $k.View = $null
+    }
+}
+
 function Show-SoftKeyboard {
     # The served view may be the decor rather than NativeActivity's content.
     $decor = Get-WindowDecor
     $manager = [IntPtr]::Zero
     try {
+        $target = if ($script:EditorIds.View) { $script:EditorIds.View } else { $decor }
         $manager = Get-AndroidService 'input_method'
         if (!$script:ClipIds.ContainsKey('ShowSoftInput')) {
             $type = Get-JavaClass 'android/view/inputmethod/InputMethodManager'
             $script:ClipIds.ShowSoftInput = Get-JavaMethod $type 'showSoftInput' '(Landroid/view/View;I)Z'
         }
-        if ($manager -ne [IntPtr]::Zero -and (Invoke-JavaCall $script:Jni.CallBooleanMethodA $manager $script:ClipIds.ShowSoftInput @([IntPtr]$decor,[int]0))) { return }
+        if ($manager -ne [IntPtr]::Zero -and (Invoke-JavaCall $script:Jni.CallBooleanMethodA $manager $script:ClipIds.ShowSoftInput @([IntPtr]$target,[int]0))) { return }
         $script:Input.ShowSoftInput.Invoke($script:Activity, 0)
     }
     finally { Remove-JavaLocalRef $manager; Remove-JavaLocalRef $decor }
@@ -1145,7 +1258,7 @@ function Register-InputHandler {
 Export-ModuleMember -Function New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, Open-AudioOutput, Write-AudioOutput,
-    Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
+    Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
     Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,
