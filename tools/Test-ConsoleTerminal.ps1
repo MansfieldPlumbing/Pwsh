@@ -102,6 +102,13 @@ Assert-Value ($t.Key(22,0,0x1001)) "`e[1;6C" 'ctrl shift right'
 Assert-Value ($t.Key(0,0x1f600,0)) "`u{1f600}" 'non BMP'
 Assert-Value ($t.Key(66,10,0)) "`r" 'return'
 Assert-Value ($t.Paste('abc')) 'abc' 'paste'
+Assert-Value ($t.FocusChanged($false)) '' 'focus opt-in'
+[void]$t.Feed("`e[?100")
+[void]$t.Feed("4h")
+Assert-Value ($t.FocusChanged($false)) "`e[O" 'focus out'
+Assert-Value ($t.FocusChanged($true)) "`e[I" 'focus in'
+[void]$t.Feed("`e[?1004l")
+Assert-Value ($t.FocusChanged($true)) '' 'focus disabled'
 [void]$t.Feed("`e[?1;2004h")
 Assert-Value ($t.Key(20,0,0)) "`eOB" 'application down'
 Assert-Value ($t.Paste("a`e[201~b")) "`e[200~a[201~b`e[201~" 'bracketed paste'

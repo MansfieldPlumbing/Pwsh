@@ -9,6 +9,23 @@ if ($geometry::DistanceSquared(1.5,-2.0,4.5,2.0) -ne 25.0 -or
     $geometry::PinchSize(12,3,2) -ne 27.0 -or $geometry::PinchSize(12,1,2) -ne 3.0) {
     throw 'Two-finger geometry changed'
 }
+$strip = New-ConsoleTabs
+Add-ConsoleTab $strip
+$firstTab = $strip.Active
+$firstTab.Model.EditorInsert('keep')
+Add-ConsoleTab $strip
+$secondTab = $strip.Active
+$strip.OpenSettings()
+$strip.Arrange(2400,135)
+if ($strip.DropIndex($strip.Width/2-1) -ne 0 -or $strip.DropIndex($strip.Width/2) -ne 1) { throw 'Midpoint gap' }
+if (!$strip.MoveTab($strip.Settings.Id,0) -or !$strip.Close() -or $strip.Active -ne $secondTab) { throw 'Settings origin lost after move' }
+if (!$strip.MoveTab($firstTab.Id,2) -or $strip.Items[1] -ne $firstTab -or $strip.Active.Model.GetEditorText() -cne 'keep') { throw 'Reorder lost state' }
+if ($strip.MoveTab(-1,0) -or $strip.MoveTab($firstTab.Id,3) -or $strip.Active -ne $firstTab) { throw 'Stale drop' }
+$strip.OpenSettings()
+$strip.Select($secondTab)
+$strip.OpenSettings()
+if (!$strip.Close() -or $strip.Active -ne $secondTab) { throw 'Settings reused old origin' }
+'PASS stable tab move, midpoint gaps, stale drops and Settings return'
 function Wait-ConsoleTabs {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ((Receive-ConsoleTabs $tabs)) {

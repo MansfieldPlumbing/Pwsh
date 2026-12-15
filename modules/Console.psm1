@@ -456,7 +456,14 @@ class ConsoleTerminal {
     hidden [bool] $Wrap = $true
     hidden [bool] $Visible = $true
     hidden [bool] $ApplicationCursor
+    hidden [bool] $FocusReporting
     hidden [bool] $Bracketed
+
+    [string] FocusChanged([bool] $Focused) {
+        if (!$this.FocusReporting) { return '' }
+        if ($Focused) { return "`e[I" }
+        return "`e[O"
+    }
 
     ConsoleTerminal([int] $width, [int] $height) { $this.Resize($width, $height) }
 
@@ -547,6 +554,7 @@ class ConsoleTerminal {
             1 { $this.ApplicationCursor = $on }
             7 { $this.Wrap = $on; $this.PendingWrap = $false }
             25 { $this.Visible = $on }
+            1004 { $this.FocusReporting = $on }
             2004 { $this.Bracketed = $on }
             1049 {
                 if ($on -and $null -eq $this.Primary) {

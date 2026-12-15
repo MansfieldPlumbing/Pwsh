@@ -8,6 +8,7 @@ class WorkspaceTab {
 }
 
 class SettingsTab : WorkspaceTab {
+    [int] $Category
     [int] $Zoom = 100
     [bool] $Highlight = $true
     [bool] $Sound = $true
@@ -92,6 +93,7 @@ class SettingsTab : WorkspaceTab {
 class TabStrip {
     [Collections.Generic.List[WorkspaceTab]] $Items = [Collections.Generic.List[WorkspaceTab]]::new()
     [WorkspaceTab] $Active
+    hidden [int] $ReturnId
     hidden [int] $NextId = 1
     [int] $First
     [int] $Visible
@@ -108,6 +110,9 @@ class TabStrip {
 
     [void] Select([WorkspaceTab] $Tab) {
         if (!$this.Items.Contains($Tab)) { throw 'Tab is not open.' }
+        if ($Tab -is [SettingsTab] -and $null -ne $this.Active -and $this.Active -ne $Tab) {
+            $this.ReturnId = $this.Active.Id
+        }
         $this.Active = $Tab
         $Tab.Attention = $false
     }
@@ -140,6 +145,30 @@ class TabStrip {
         return $this.Items[$this.First+$i]
     }
 
+    # PowerPad's Get-TabDropIndex uses gaps between titles, before removal.
+    [int] DropIndex([float] $X) {
+        if ($this.Visible -lt 1 -or $this.Width -le 0) { return -1 }
+        $gap = [int][Math]::Floor(($X-$this.Start)/$this.Width + 0.5)
+        return $this.First + [Math]::Clamp($gap,0,$this.Visible)
+    }
+
+    [bool] MoveTab([int] $Id,[int] $Gap) {
+        if ($Gap -lt 0 -or $Gap -gt $this.Items.Count) { return $false }
+        for ($i=0;$i -lt $this.Items.Count;$i++) {
+            $tab = $this.Items[$i]
+            if ($tab.Id -ne $Id) { continue }
+            $to = $Gap
+            if ($to -gt $i) { $to-- }
+            if ($to -ne $i) {
+                $this.Items.RemoveAt($i)
+                $this.Items.Insert($to,$tab)
+            }
+            $this.Select($tab)
+            return $true
+        }
+        return $false
+    }
+
     [void] Cycle([int] $Step) {
         $count = $this.Items.Count
         $this.Select($this.Items[($this.Items.IndexOf($this.Active) + $Step % $count + $count) % $count])
@@ -152,6 +181,11 @@ class TabStrip {
         $index = $this.Items.IndexOf($this.Active)
         $this.Active.Close()
         $this.Items.RemoveAt($index)
+        if ($this.Active -is [SettingsTab]) {
+            foreach ($candidate in $this.Items) {
+                if ($candidate.Id -eq $this.ReturnId) { $this.Select($candidate); return $true }
+            }
+        }
         $this.Select($this.Items[[Math]::Max(0, $index - 1)])
         return $true
     }
