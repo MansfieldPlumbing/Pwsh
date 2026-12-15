@@ -105,6 +105,24 @@ after handoff, then test background, resume and repeated launches.
 The console still needs SMA for drawing and dispatch. The next larger
 target is a compiled graphical app with a detachable surface.
 
+### Compiler handoff — ScriptType (STS)
+
+PSC's existing ScriptType system is the semantic authority for compilation
+and reflection (PSC AGENTS.md, “ScriptType (STS)”). Preserve nominal identity,
+structural compatibility, behavioral contracts and authority separately.
+The design draws on TypeScript, NT and BitTorrent. Consult PSC's own API
+for the existing machinery before adding bindings or metadata. Treat
+Subsystem's VOM as prior art. Do not introduce a parallel object model.
+
+The owner's goal is full reflection on compiled native artifacts. Trace one
+workspace method from its STS definition through managed and ARM64 emission.
+Reopen the emitted artifact in a fresh process without source, SMA or the
+original managed assembly. Use STS to discover its declaring type, identity,
+signature and member contract, bind it and invoke it on compatible hardware.
+Record which metadata travels with the artifact and any runtime dependencies.
+Today's geometry receipt proves native execution and ELF exports only.
+Independent STS reflection over that library remains unverified.
+
 ## Names
 
 A program that implements `PSHost` and runs an interactive console is a
