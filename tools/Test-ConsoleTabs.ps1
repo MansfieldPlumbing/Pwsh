@@ -78,6 +78,42 @@ try {
         'PASS preference roundtrip and rejection of malformed state'
     }
     finally { [IO.File]::Delete($file) }
+
+    $model = New-ConsoleModel 40 20
+    [void]$model.Compose((New-ConsoleFrame $model))
+    if (!$model.HitsPrompt(300,65,600,40,120) -or $model.HitsPrompt(300,81,600,40,120) -or
+        $model.HitsPrompt(1,65,600,40,120)) { throw 'Prompt capsule bounds' }
+    $model.Write('Output', ("line`n"*35))
+    $model.Scroll(-10)
+    [void]$model.Compose((New-ConsoleFrame $model))
+    if ($model.HitsPrompt(300,780,600,40,120)) { throw 'Prompt hit through scrollback' }
+    'PASS prompt capsule and offscreen exclusion'
+
+    $root = [IO.Directory]::CreateTempSubdirectory().FullName
+    $appDir = [IO.Directory]::CreateDirectory([IO.Path]::Combine($root,'Apps'))
+    $appFile = [IO.Path]::Combine($appDir.FullName,'My App.ps1')
+    $other = [IO.Path]::Combine($appDir.FullName,'Ignored.txt')
+    try {
+        [IO.File]::WriteAllText($appFile,'$n=73; "Local app"')
+        [IO.File]::WriteAllText($other,'')
+        $files = $tabs.Apps($root)
+        if ($files.Length -ne 1 -or $files[0].FullName -ne $appFile) { throw 'App discovery' }
+        Add-ConsoleTab $tabs -Script $files[0]
+        Wait-ConsoleTabs
+        if ($tabs.Active.Caption -ne 'My App' -or $tabs.Active.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 73 -or
+            $a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 42) { throw 'Script app isolation' }
+        [void]$tabs.Close()
+        [IO.File]::Delete($appFile)
+        try { Add-ConsoleTab $tabs -Script $files[0]; throw 'Removed app launched' }
+        catch { if ($_.Exception.Message -ne 'App is unavailable. Reopen the menu.') { throw } }
+        'PASS script app discovery, explicit launch, isolation and removal'
+    }
+    finally {
+        [IO.File]::Delete($appFile)
+        [IO.File]::Delete($other)
+        $appDir.Delete()
+        [IO.Directory]::Delete($root)
+    }
 }
 finally {
     foreach ($tab in $tabs.Items) { $tab.Close() }

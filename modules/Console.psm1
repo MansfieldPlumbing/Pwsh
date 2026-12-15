@@ -698,6 +698,20 @@ class ConsoleModel {
     [void] SetEditorColors([int[]] $colors) { $this.EditorColors = $colors }
     [string] GetEditorText() { return [ConsoleModel]::Text($this.Editor) }
     [int] GetCaret() { return $this.Caret }
+
+    # Rounded touch target across the prompt, independent of the terminal zoom.
+    [bool] HitsPrompt([float] $X, [float] $Y, [float] $Width, [float] $Height, [float] $Diameter) {
+        $radius = [Math]::Max($Height,$Diameter) / 2.0
+        $radius = [Math]::Min($radius,$Width/2.0)
+        $cx = [Math]::Clamp([double]$X,$radius,$Width-$radius)
+        for ($i = $this.RowMeta.Count-1; $i -ge $this.ViewStart -and $this.RowMeta[$i][0] -eq 2; $i--) {
+            $row = $i-$this.ViewStart
+            if ($row -ge $this.Rows) { continue }
+            $dy = $Y - ($row+0.5)*$Height
+            if (($X-$cx)*($X-$cx)+$dy*$dy -le $radius*$radius) { return $true }
+        }
+        return $false
+    }
     # Replaces the editor text and puts the caret at scalar index $caret.
     [void] SetEditorText([string] $text, [int] $caret) {
         $this.Editor.Clear(); $this.Editor.AddRange([ConsoleModel]::Scalars($text))

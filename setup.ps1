@@ -7383,6 +7383,7 @@ function Get-StartupScriptAssets {
     $root = $script:RepositoryRoot
     $files = [System.Collections.Generic.List[string]]::new()
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))

@@ -34,13 +34,18 @@ function global:Open-ConsoleTab {
 }
 Open-ConsoleTab
 if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
-function global:Switch-ConsoleTab([int] $Action) {
+function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script) {
+    $global:AppMenu = $null
     Stop-LooperTimer
     $global:G.Mode = 'done'
     $global:G.LastTapTicks = 0L
     try {
         switch ($Action) {
             0 { Open-ConsoleTab }
+            5 {
+                Add-ConsoleTab $global:ConsoleTabs $global:ConsoleOptions $global:PROFILE -Script $Script
+                Start-LooperTimer -Name Command -Milliseconds 40
+            }
             2 { [void]$global:ConsoleTabs.Close() }
             4 {
                 $global:ConsoleTabs.OpenSettings()
@@ -127,10 +132,53 @@ function global:Invoke-SettingsTouch([float] $X,[float] $Y) {
     }
 }
 
+function global:Open-AppMenu {
+    Stop-LooperTimer
+    $global:G.Mode = 'done'
+    $global:G.LastTapTicks = 0L
+    $apps = $global:ConsoleTabs.Apps($env:PWSH_USER_SCRIPTS)
+    $global:AppMenu = @{ Files=$apps; First=0; Press=-2 }
+    Request-WindowDraw
+}
+
+function global:Show-AppMenu($Canvas) {
+    $menu = $global:AppMenu
+    if (!$menu) { return }
+    $layout = $global:ConsoleLayout
+    $u = [Math]::Min([double]$layout.Unit, $layout.Height/5.5)
+    $right = $layout.Left+$layout.Width-0.10*$u
+    $left = [Math]::Max($layout.Left+0.1*$u,$right-5.6*$u)
+    $top = $layout.Top+0.06*$u
+    $labels = [Collections.Generic.List[string]]::new()
+    $labels.Add('PowerShell')
+    $labels.Add('Settings')
+    $labels.Add('Workspace.ps1')
+    $limit = [int][Math]::Floor($layout.Height/$u-0.12)-3
+    $menu.Paged = $menu.Files.Count -gt $limit
+    if ($menu.Paged) { $limit-- }
+    $menu.Count = [Math]::Min($limit,$menu.Files.Count-$menu.First)
+    for ($i=0; $i -lt $menu.Count; $i++) { $labels.Add($menu.Files[$menu.First+$i].Name) }
+    if ($menu.Paged) { $labels.Add('More apps   ›') }
+    $menu.Left = $left; $menu.Right = $right; $menu.Top = $top; $menu.Unit = $u; $menu.Rows = $labels.Count
+    $bottom = $top+$labels.Count*$u
+    Add-CanvasRoundRect $Canvas $left $top $right $bottom (0.14*$u) -Color (ConvertTo-CanvasColor 0x545454)
+    Add-CanvasRoundRect $Canvas ($left+2) ($top+2) ($right-2) ($bottom-2) (0.14*$u) -Color (ConvertTo-CanvasColor 0x292929)
+    for ($i=0; $i -lt $labels.Count; $i++) {
+        $y = $top+$u*$i
+        if ($i -eq 2) { Add-CanvasRect $Canvas ($left+4) $y ($right-4) ($y+2) -Color (ConvertTo-CanvasColor 0x505050) }
+        $fs = 0.30*$u
+        $label = $labels[$i]
+        if ($i -ge 3 -and $i -lt 3+$menu.Count) { $label = "Apps / $label" }
+        $advance = Measure-CanvasText $label -Size $fs -Typeface $global:TabFont
+        if ($advance -gt $right-$left-0.5*$u) { $fs *= ($right-$left-0.5*$u)/$advance }
+        Add-CanvasText $Canvas $label -X ($left+0.25*$u) -Y ($y+0.61*$u) -Size $fs -Color (ConvertTo-CanvasColor 0xf5f5f5) -Typeface $global:TabFont
+    }
+}
+
 Register-WindowDrawHandler {
     param($Canvas)
     $size = Get-CanvasSize $Canvas
-    $inset = Get-SystemBarInsets
+    $inset = Get-SystemBarInsets -Keyboard
     $areaW = $size.Width - $inset.Left - $inset.Right; $areaH = $size.Height - $inset.Top - $inset.Bottom
     $bar = [float][Math]::Min($areaH / 5, [Math]::Min($size.Width,$size.Height) / 8)
     $gridTop = $inset.Top + $bar
@@ -195,10 +243,11 @@ Register-WindowDrawHandler {
         Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
     }
     Add-CanvasText $Canvas '+' -X ($right+$tabs.Start+0.36*$b) -Y ($base+0.04*$b) -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
-    Add-CanvasText $Canvas '⚙' -X ($gearLeft+0.25*$gear) -Y ($base+0.05*$gear) -Size (0.48*$gear) -Color $fg -Typeface $global:TabFont
+    Add-CanvasText $Canvas '⌄' -X ($gearLeft+0.25*$gear) -Y $base -Size (0.48*$gear) -Color $fg -Typeface $global:TabFont
+    $global:ConsoleLayout = @{ Left=$inset.Left; Top=$gridTop; Width=$areaW; Height=$areaH; Unit=$gear }
     if ($settingsOpen) {
-        $global:ConsoleLayout = @{ Left = $inset.Left; Top = $gridTop }
         Show-WorkspaceSettings $Canvas $inset.Left $gridTop $areaW $areaH $gear
+        Show-AppMenu $Canvas
         return
     }
     if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30 * $tabs.Settings.Zoom / 100) }
@@ -224,7 +273,9 @@ Register-WindowDrawHandler {
     # The progress row: the first row whose first cell has palette background 11.
     $progressRow = -1
     for ($r = 0; $r -lt $m.GetRows(); $r++) { $w2 = $frame[($r * $m.GetCols()) * 3 + 2]; if ((($w2 -shr 24) -band 3) -eq 1 -and ($w2 -band 0xff) -eq 11) { $progressRow = $r; break } }
-    $global:ConsoleLayout = @{ Left = $inset.Left; Top = $gridTop; CellW = $cw; CellH = $ch }
+    $global:ConsoleLayout.CellW = $cw
+    $global:ConsoleLayout.CellH = $ch
+    Show-AppMenu $Canvas
     $global:ConsoleSurfaceWidth = $size.Width
     $global:ConsoleZoom = @{ AreaW = $areaW; AreaH = $areaH; WidthPerPx = $cw / $textSize; HeightPerPx = $ch / $textSize }
     if ($null -eq $global:ConsoleGestureInsets) { $global:ConsoleGestureInsets = Get-SystemBarInsets -Gestures }
@@ -319,6 +370,36 @@ $global:G.LastTapTicks = 0L; $global:G.LastTapX = 0.0; $global:G.LastTapY = 0.0;
 Register-InputHandler -Handle {
     param($Event)
     $g = $global:G; $l = $global:ConsoleLayout
+    $menu = $global:AppMenu
+    if ($menu) {
+        if ($Event.Type -eq 'key') {
+            if ($Event.KeyCode -in 3,24,25,26,164) { return $false }
+            if ($Event.Action -eq 1) { $global:AppMenu = $null; Request-WindowDraw }
+            return $true
+        }
+        if (!$menu.Unit) { return $true }
+        $row = [int][Math]::Floor(($Event.Y-$menu.Top)/$menu.Unit)
+        if ($Event.X -lt $menu.Left -or $Event.X -ge $menu.Right -or $row -ge $menu.Rows) { $row = -1 }
+        if ($Event.Action -eq 0) { $menu.Press = $row }
+        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1) { $menu.Press = -1 }
+        elseif ($Event.Action -eq 1) {
+            if ($menu.Press -eq -2) { $menu.Press = -1; return $true }
+            $global:AppMenu = $null
+            if ($row -ge 0 -and $row -eq $menu.Press) {
+                if ($row -eq 0) { Switch-ConsoleTab 0 }
+                elseif ($row -eq 1) { Switch-ConsoleTab 4 }
+                elseif ($row -eq 2) { Switch-ConsoleTab 5 $global:WorkspaceScript }
+                elseif ($row -lt 3+$menu.Count) { Switch-ConsoleTab 5 $menu.Files[$menu.First+$row-3] }
+                else {
+                    $menu.First = ($menu.First+$menu.Count) % $menu.Files.Count
+                    $menu.Press = -1
+                    $global:AppMenu = $menu
+                }
+            }
+            Request-WindowDraw
+        }
+        return $true
+    }
     $settingsOpen = $global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings
     if (!$settingsOpen) { $m = $global:ConsoleTabs.Active.Model }
     # --- keys (hardware keyboard, or the soft keyboard's key events) ---
@@ -370,7 +451,7 @@ Register-InputHandler -Handle {
         $g.Mode = 'done'
         if ($bar.Tab -ne $global:ConsoleTabs.Active) { return $true }
         $tabs = $global:ConsoleTabs
-        if ($Event.X -ge $bar.Gear) { Switch-ConsoleTab 4; return $true }
+        if ($Event.X -ge $bar.Gear) { Open-AppMenu; return $true }
         $x = $Event.X - $l.Left
         $right = $tabs.Start + $tabs.Visible*$tabs.Width
         $target = $tabs.Hit($x)
@@ -518,8 +599,12 @@ Register-InputHandler -Handle {
                 $text = $m.SelectionText(); Set-AndroidClipboard -Text $text; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
                 Write-AndroidLog ("CONSOLE COPIED {0} chars, {1}" -f $text.Length, $(if ($g.ByLine) { 'lines' } else { 'characters' }))
             }
-            elseif ($g.Mode -in 'pending', 'pending2') {   # a tap: clears a selection, and arms tap-then-hold
+            elseif ($Event.Action -eq 1 -and $g.Mode -in 'pending', 'pending2') {
                 if ($m.HasSelection()) { $m.ClearSelection(); $global:ConsoleDirty = $true }
+                elseif ($m.HitsPrompt(($Event.X-$l.Left),($Event.Y-$l.Top),$l.Width,$l.CellH,$l.Unit)) {
+                    Show-SoftKeyboard
+                    $global:ConsoleKeyboard = $true
+                }
                 $g.LastTapTicks = [DateTime]::UtcNow.Ticks; $g.LastTapX = $Event.X; $g.LastTapY = $Event.Y
             }
             $g.Mode = 'none'; $g.FocusCell = $null
@@ -534,6 +619,7 @@ Write-AndroidLog 'CONSOLE handler registered'
 # The user's profile, inside the console session. Profile.ps1 is found in the
 # app's files directory with the same case-insensitive match the host uses.
 $files = [IO.Path]::TrimEndingDirectorySeparator([AppContext]::BaseDirectory)
+$global:WorkspaceScript = [IO.FileInfo]::new([IO.Path]::Combine($PSScriptRoot,'Workspace.ps1'))
 $global:PROFILE = [IO.Path]::Combine($files, 'Profile.ps1')
 foreach ($f in [IO.Directory]::GetFiles($files)) {
     if ([string]::Equals([IO.Path]::GetFileName($f), 'Profile.ps1', [StringComparison]::OrdinalIgnoreCase)) { $global:PROFILE = $f; break }

@@ -765,18 +765,16 @@ function Register-ActivityDestroyHandler {
 
 function Get-SystemBarInsets {
     <# The window's system-bar insets in pixels (WindowInsets.Type.systemBars, API 30), or with -Gestures the zones Android reserves for its edge gestures (systemGestures); zeros before the window is attached. #>
-    param([switch] $Gestures)
+    param([switch] $Gestures, [switch] $Keyboard)
     $e = $script:JniEnv; $j = $script:Jni
     if ($null -eq $script:InsetIds) {
-        $activity = Get-JavaClass 'android/app/Activity'; $window = Get-JavaClass 'android/view/Window'
         $view = Get-JavaClass 'android/view/View'; $insets = Get-JavaClass 'android/view/WindowInsets'
         $type = Get-JavaClass 'android/view/WindowInsets$Type'; $box = Get-JavaClass 'android/graphics/Insets'
         $script:InsetIds = @{
-            GetWindow = Get-JavaMethod $activity 'getWindow' '()Landroid/view/Window;'
-            GetDecorView = Get-JavaMethod $window 'getDecorView' '()Landroid/view/View;'
             GetRootWindowInsets = Get-JavaMethod $view 'getRootWindowInsets' '()Landroid/view/WindowInsets;'
             TypeClass = $type
             SystemBars = Get-JavaMethod $type 'systemBars' '()I' -Static
+            Ime = Get-JavaMethod $type 'ime' '()I' -Static
             SystemGestures = Get-JavaMethod $type 'systemGestures' '()I' -Static
             GetInsets = Get-JavaMethod $insets 'getInsets' '(I)Landroid/graphics/Insets;'
             Left = Get-JavaField $box 'left' 'I'; Top = Get-JavaField $box 'top' 'I'
@@ -784,13 +782,12 @@ function Get-SystemBarInsets {
         }
     }
     $k = $script:InsetIds
-    $activityObject = $Interop::ReadIntPtr($script:Activity, 3 * [IntPtr]::Size)   # ANativeActivity.clazz
-    $window = Invoke-JavaCall $j.CallObjectMethodA $activityObject $k.GetWindow
-    $decor = Invoke-JavaCall $j.CallObjectMethodA $window $k.GetDecorView
+    $decor = Get-WindowDecor
     $root = Invoke-JavaCall $j.CallObjectMethodA $decor $k.GetRootWindowInsets
     $result = [pscustomobject]@{ Left = 0; Top = 0; Right = 0; Bottom = 0 }
     if ($root -ne [IntPtr]::Zero) {
         $mask = Invoke-JavaCall $j.CallStaticIntMethodA $k.TypeClass $(if ($Gestures) { $k.SystemGestures } else { $k.SystemBars })
+        if ($Keyboard) { $mask = $mask -bor (Invoke-JavaCall $j.CallStaticIntMethodA $k.TypeClass $k.Ime) }
         $box = Invoke-JavaCall $j.CallObjectMethodA $root $k.GetInsets @([int]$mask)
         $result = [pscustomobject]@{
             Left = $j.GetIntField.Invoke($e, $box, $k.Left); Top = $j.GetIntField.Invoke($e, $box, $k.Top)
@@ -798,7 +795,7 @@ function Get-SystemBarInsets {
         }
         Remove-JavaLocalRef $box; Remove-JavaLocalRef $root
     }
-    Remove-JavaLocalRef $decor; Remove-JavaLocalRef $window
+    Remove-JavaLocalRef $decor
     $result
 }
 
@@ -878,16 +875,23 @@ function Get-AndroidProcessBindings {
     $result
 }
 
-function Get-ClipboardManager {
+function Get-WindowDecor {
     Initialize-ClipboardIds
-    $name = New-JavaString 'clipboard'
-    try { Invoke-JavaCall $script:Jni.CallObjectMethodA (Get-ActivityObject) $script:ClipIds.GetSystemService @([IntPtr]$name) } finally { Remove-JavaLocalRef $name }
+    $window = Invoke-JavaCall $script:Jni.CallObjectMethodA (Get-ActivityObject) $script:ClipIds.GetWindow
+    try { Invoke-JavaCall $script:Jni.CallObjectMethodA $window $script:ClipIds.GetDecorView }
+    finally { Remove-JavaLocalRef $window }
+}
+
+function Get-AndroidService([string] $Name) {
+    Initialize-ClipboardIds
+    $key = New-JavaString $Name
+    try { Invoke-JavaCall $script:Jni.CallObjectMethodA (Get-ActivityObject) $script:ClipIds.GetSystemService @([IntPtr]$key) } finally { Remove-JavaLocalRef $key }
 }
 
 function Set-AndroidClipboard {
     <# Puts plain text on Android's clipboard (ClipData.newPlainText, ClipboardManager.setPrimaryClip). Main thread only. #>
     param([Parameter(Mandatory)][AllowEmptyString()][string] $Text)
-    $k = $script:ClipIds; $manager = Get-ClipboardManager; $k = $script:ClipIds
+    $manager = Get-AndroidService 'clipboard'; $k = $script:ClipIds
     $label = New-JavaString 'Pwsh'; $body = New-JavaString $Text
     try {
         $clip = Invoke-JavaCall $script:Jni.CallStaticObjectMethodA $k.DataClass $k.NewPlainText @([IntPtr]$label, [IntPtr]$body)
@@ -899,7 +903,7 @@ function Set-AndroidClipboard {
 
 function Get-AndroidClipboard {
     <# The clipboard's first item as text, or an empty string. Android lets only the focused app read it. #>
-    $manager = Get-ClipboardManager; $k = $script:ClipIds; $text = ''
+    $manager = Get-AndroidService 'clipboard'; $k = $script:ClipIds; $text = ''
     try {
         $clip = Invoke-JavaCall $script:Jni.CallObjectMethodA $manager $k.GetPrimaryClip
         if ($clip -ne [IntPtr]::Zero) {
@@ -925,10 +929,9 @@ function Invoke-HapticFeedback {
         $h = Get-JavaClass 'android/view/HapticFeedbackConstants'
         $script:HapticIds[$Constant] = $script:Jni.GetStaticIntField.Invoke($script:JniEnv, $h, (Get-JavaField $h $Constant 'I' -Static))
     }
-    $window = Invoke-JavaCall $script:Jni.CallObjectMethodA (Get-ActivityObject) $k.GetWindow
-    $decor = Invoke-JavaCall $script:Jni.CallObjectMethodA $window $k.GetDecorView
-    [void](Invoke-JavaCall $script:Jni.CallBooleanMethodA $decor $k.PerformHaptic @([int]$script:HapticIds[$Constant]))
-    Remove-JavaLocalRef $decor; Remove-JavaLocalRef $window
+    $decor = Get-WindowDecor
+    try { [void](Invoke-JavaCall $script:Jni.CallBooleanMethodA $decor $k.PerformHaptic @([int]$script:HapticIds[$Constant])) }
+    finally { Remove-JavaLocalRef $decor }
 }
 
 $script:LooperTimers = @{}
@@ -1053,7 +1056,21 @@ function Get-KeyUnicode {
     [int](Invoke-JavaCall $script:Jni.CallIntMethodA $k.Maps[$DeviceId] $k.Get @([int]$KeyCode, [int]$MetaState))
 }
 
-function Show-SoftKeyboard { <# ANativeActivity_showSoftInput, SHOW_SOFT_INPUT_FORCED (2). #> $script:Input.ShowSoftInput.Invoke($script:Activity, 2) }
+function Show-SoftKeyboard {
+    # The served view may be the decor rather than NativeActivity's content.
+    $decor = Get-WindowDecor
+    $manager = [IntPtr]::Zero
+    try {
+        $manager = Get-AndroidService 'input_method'
+        if (!$script:ClipIds.ContainsKey('ShowSoftInput')) {
+            $type = Get-JavaClass 'android/view/inputmethod/InputMethodManager'
+            $script:ClipIds.ShowSoftInput = Get-JavaMethod $type 'showSoftInput' '(Landroid/view/View;I)Z'
+        }
+        if ($manager -ne [IntPtr]::Zero -and (Invoke-JavaCall $script:Jni.CallBooleanMethodA $manager $script:ClipIds.ShowSoftInput @([IntPtr]$decor,[int]0))) { return }
+        $script:Input.ShowSoftInput.Invoke($script:Activity, 0)
+    }
+    finally { Remove-JavaLocalRef $manager; Remove-JavaLocalRef $decor }
+}
 function Hide-SoftKeyboard { <# ANativeActivity_hideSoftInput, flags 0. #> $script:Input.HideSoftInput.Invoke($script:Activity, 0) }
 
 # --- 10. Input --------------------------------------------------------------------------

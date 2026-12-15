@@ -48,6 +48,7 @@ class ConsoleTab : WorkspaceTab {
     [ConsoleModel] $Model
     [hashtable] $Session
     [string] $ProfileMarker
+    [IO.FileInfo] $Script
     [bool] Busy() { return $null -ne $this.Session.Invocation }
     [void] Close() { Close-ConsoleSession $this.Session }
 }
@@ -124,6 +125,19 @@ class TabStrip {
 class ConsoleTabs : TabStrip {
     [SettingsTab] $Settings = [SettingsTab]::new()
 
+    [IO.FileInfo[]] Apps([string] $Root) {
+        $result = [Collections.Generic.List[IO.FileInfo]]::new()
+        if (!$Root) { return $result.ToArray() }
+        $folder = [IO.DirectoryInfo]::new([IO.Path]::Combine($Root,'Apps'))
+        if (!$folder.Exists -or $folder.LinkTarget) { return $result.ToArray() }
+        foreach ($file in $folder.EnumerateFiles()) {
+            if ($file.Extension -ceq '.ps1' -and !$file.LinkTarget -and !$file.Name.StartsWith('.')) {
+                $result.Add($file)
+            }
+        }
+        return $result.ToArray()
+    }
+
     [void] OpenSettings() {
         if ($this.Items.Contains($this.Settings)) { $this.Select($this.Settings) }
         else { $this.Add($this.Settings) }
@@ -155,14 +169,27 @@ class ConsoleTabs : TabStrip {
 function New-ConsoleTabs { [ConsoleTabs]::new() }
 
 function Add-ConsoleTab {
-    param([ConsoleTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath)
+    param([ConsoleTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
+    if ($Script) {
+        $Script.Refresh()
+        if (!$Script.Exists -or $Script.LinkTarget -or $Script.Directory.LinkTarget -or $Script.Extension -cne '.ps1') {
+            throw 'App is unavailable. Reopen the menu.'
+        }
+    }
     $tab = [ConsoleTab]::new()
-    $tab.Model = New-ConsoleModel 80 24
+    $cols = if ($Tabs.Active -is [ConsoleTab]) { $Tabs.Active.Model.GetCols() } else { 80 }
+    $tab.Model = New-ConsoleModel $cols 24
     $tab.Session = New-ConsoleSession @Options
     try {
         if ($ProfilePath) { $tab.Session.Runspace.SessionStateProxy.SetVariable('PROFILE', $ProfilePath) }
+        if ($Script) {
+            $tab.Script = $Script
+            $tab.Caption = [IO.Path]::GetFileNameWithoutExtension($Script.Name)
+            $tab.Model.SetPrompt('Running> ')
+            Start-ConsoleSubmission $tab.Session -ProfilePath $Script.FullName -Width $cols
+        }
         $Tabs.Add($tab)
-        $tab.Caption = "PowerShell $($tab.Id)"
+        if (!$Script) { $tab.Caption = "PowerShell $($tab.Id)" }
     }
     catch { Close-ConsoleSession $tab.Session; throw }
 }

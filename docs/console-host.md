@@ -155,7 +155,8 @@ One tab stays open. Hardware keys include Ctrl+Shift+T, Ctrl+Shift+W,
 Ctrl+Tab and Ctrl+Shift+Tab. Tabs last for the current activity.
 
 The strip uses Canvas coordinates and system text independent of terminal
-zoom. Tap the gear or press Ctrl+, for Settings. This graphical tab has
+zoom. Choose Settings from the dropdown beside **+** or press `Ctrl+,`.
+This graphical tab has
 no terminal model or worker. Running commands continue in their own tabs.
 The last console stays open even with Settings visible.
 
@@ -169,3 +170,36 @@ Text size adjusts the shared console scale. Tap the percentage to restore
 and newly submitted commands. Scroll boundary audio and touch vibration
 are independent. Changes are saved in the app's private workspace.prefs
 file. A warning appears if persistence fails.
+
+### Script apps
+
+Choose **Workspace.ps1** from the dropdown to open a separate PowerShell
+tab with a runtime report. It creates the private Apps folder and leaves
+its path in `$Apps`. Save a trusted script there, for example
+
+```powershell
+Set-Content -LiteralPath "$Apps/Clock.ps1" -Value 'Get-Date'
+```
+
+Reopen the dropdown and choose **Apps / Clock.ps1**. Each launch gets
+its own console and worker. The script's definitions remain available
+at its prompt. Opening the menu lists files without running them.
+Only direct, non-hidden .ps1 files are listed. This shares the app's
+permissions and files. Separate runspaces provide no security sandbox.
+
+Tap near the prompt to show the keyboard. Hold to paste, tap then hold
+to submit, or hold two fingers to toggle the keyboard. Dragging and
+pinching take precedence over tap actions.
+
+### ARM64 preview verification
+
+On the SM8550, the native activity's keyboard request failed at
+`PHASE_CLIENT_VIEW_SERVED`. Targeting the served decor view through
+`InputMethodManager` brought up the keyboard. Taps on 4, 2 and Enter
+produced 42. On redraw, the grid accounted for the 943-pixel keyboard
+inset and changed from 51 to 29 rows. Full composing text, selection
+and deletion through an InputConnection remain unverified.
+
+A Clock.ps1 created from the Workspace prompt survived a signed
+in-place update of the preview package. Selecting it from the dropdown
+ran Get-Date in its own tab. This build still starts through SMA.
