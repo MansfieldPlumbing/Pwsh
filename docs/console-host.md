@@ -232,6 +232,45 @@ Points use a 512 by 512 surface. The optional fifth entry is the pointer
 ID. Times are absolute milliseconds. This is a headless replay on the
 host. The device package still uses ahead-of-launch compilation.
 
+### Preview the same source through PowerPad on Windows
+
+Use a trusted PSC checkout and an existing x64 PowerPad build. Run in
+PowerShell 7.7 on Windows. The preview opens a separate PowerPad window.
+Drag with the mouse, use T, R, F, Space or Backspace, and exit with Escape.
+Supply -Seconds 10 for a timed check. No APK rebuild is needed.
+
+```powershell
+$paths = @{
+    PscPath = 'C:/dev/psc/PSC.ps1'
+    PowerPadPath = 'C:/dev/codepad/build/qualification/psc-deadline/PowerPad.dll'
+}
+./tools/Test-GraphicsBindings.ps1 @paths
+./tools/Show-PowerPadPreview.ps1 @paths -Source ./scripts/graphics/Cube.ps1
+```
+
+Get-PscGraphicsType uses PSC OpenDocument and LowerDeclarations. Both
+DrawingSurface and PixelApp lower independently. Get-GraphicsBindings
+returns the executable mapping. New-DrawingSurface attaches its operations
+to the typed fields. The PowerShell driver and callbacks need a runspace.
+This is a CLI delegate realization. STS binding selection remains future work.
+
+| Operation | PowerPadGraphics | AndroidCanvas |
+| --- | --- | --- |
+| Paint | Fill with DIP position, size, RGB or invariant RGBA and radius | Add-CanvasRect or Add-CanvasRoundRect with scaled pixel edges, ARGB and radius |
+| Push | Clip with position and size | Save-CanvasState followed by Set-CanvasClip |
+| Pop | Unclip | Restore-CanvasState with the saved count |
+| BlitOpaque | Optional Upload via CreateBitmap and DrawBitmap | Horizontal runs through Paint for reference comparison |
+
+Borrow the target on its owner thread inside a draw pass. PowerPad owns
+its brush cache and corner policy. Upload follows PowerPad's FourCorner
+bitmap layout and releases each temporary bitmap after drawing. Frames
+must be opaque. Direct2D uses little-endian BGRA storage. The Android
+reference test records arguments at JNI dispatch and reconstructs the
+frame. The packaged Android activity keeps its existing Bitmap.setPixels
+fast path. The Windows test exercises Direct2D and checks target health
+and brushes without reading back the rendered window. Neither test
+establishes hardware 3D or compositor equivalence.
+
 ### Planned workspace actions
 
 Opening a script keeps its source tab available. Run in tab should open
