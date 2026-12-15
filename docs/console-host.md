@@ -440,13 +440,31 @@ Tap a tab to focus it, or tap its active title to toggle the keyboard.
 Use the chevrons when the strip overflows. The square stops a running
 command. The cross closes an idle tab and focuses its previous neighbor.
 One tab stays open. Hardware keys include Ctrl+Shift+T, Ctrl+Shift+W,
-Ctrl+Tab and Ctrl+Shift+Tab. Tabs last for the current activity.
+Ctrl+Tab and Ctrl+Shift+Tab. Ctrl+Page Up/Down cycles tabs. Add Shift
+to move a tab one position without wrapping. Drag a title to an insertion
+marker and release in the strip to move it. Dragging outside the strip,
+a second contact or Android cancellation abandons the drop. Close and stop
+require a release on the same action with unchanged busy state. Tabs last
+for the current activity.
+
+PowerPadModel.MoveTab and Get-TabDropIndex supply the semantics. The
+drop position is a gap in the original order. It changes at title
+midpoints. Move the existing object by ID, then select it. Run
+tools/Test-PowerPadTabs.ps1 with the same -PscPath and -PowerPadPath
+as the graphics test to compare the compiled models. PTY programs that
+enable DEC private mode 1004 receive focus-out and focus-in sequences
+when the selected tab changes. This covers tab focus within the workspace.
 
 The strip uses Canvas coordinates and system text independent of terminal
 zoom. Choose Settings from the dropdown beside **+** or press `Ctrl+,`.
 This graphical tab has
 no terminal model or worker. Running commands continue in their own tabs.
-The last console stays open even with Settings visible.
+The last console stays open even with Settings visible. The Canvas page
+borrows PowerPad's category rail and accent marker. Narrow layouts place
+the categories above the cards. Arrow keys select a category. Back, Escape
+or the header arrow closes Settings and restores its originating tab by
+ID, even after a reorder. The separate pre-runspace presenter retains
+its original layout and shares the persisted preferences.
 
 A blue dot marks an inactive tab when its command ends, including
 cancellation or failure. For hidden tabs the corresponding overflow

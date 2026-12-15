@@ -57,7 +57,22 @@ function global:Open-ConsoleTab {
 }
 Open-ConsoleTab
 if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
-function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string] $Tool) {
+function global:Update-TabFocus($Previous,$Current) {
+    if ($Previous -eq $Current) { return }
+    foreach ($view in $Previous,$Current) {
+        if (!$view.Pty -or !$view.Busy()) { continue }
+        $sequence = $view.Model.Terminal.FocusChanged($view -eq $Current)
+        if ($sequence) {
+            try { Send-PwshPty $view.Pty $sequence }
+            catch { Write-AndroidLog 'Terminal focus delivery failed' }
+        }
+    }
+}
+
+function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string] $Tool, $Target, [int] $Gap) {
+    $global:SettingsPress = -1
+    $previous = $global:ConsoleTabs.Active
+    $global:TabPress = $null
     if ($global:EditorTab) { Hide-WorkspaceKeyboard }
     $global:AppMenu = $null
     Stop-LooperTimer
@@ -87,6 +102,8 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
                 Add-TerminalTab $global:ConsoleTabs $Tool
                 Start-LooperTimer -Name Terminal -Milliseconds 25
             }
+            7 { $global:ConsoleTabs.Select($Target) }
+            8 { [void]$global:ConsoleTabs.MoveTab($Target.Id,$Gap) }
             default { $global:ConsoleTabs.Cycle($Action) }
         }
     }
@@ -95,6 +112,7 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
         elseif ($global:ConsoleTabs.Active.App) { $global:ConsoleTabs.Active.Failure = $_.Exception.Message }
         else { $global:ConsoleTabs.Active.Model.Write('Error', "$($_.Exception.Message)`n") }
     }
+    Update-TabFocus $previous $global:ConsoleTabs.Active
     $global:ConsoleAtWall = $false
     Request-WindowDraw
 }
@@ -104,8 +122,9 @@ function global:ConvertTo-CanvasColor([int] $Rgb) {
 
 function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [float] $Width, [float] $Height, [float] $Button) {
     $prefs = $global:ConsoleTabs.Settings
-    $unit = [Math]::Min([double]$Button, $Height / 9)
-    $w = [Math]::Min($Width - 0.64*$unit, 12*$unit)
+    $unit = [Math]::Min([double]$Button, [Math]::Min($Height/6.5,$Width/7.0))
+    $wide = $Width -ge 12*$unit
+    $w = [Math]::Min($Width - 0.64*$unit, 15*$unit)
     $x = $Left + ($Width-$w)/2
     $r = $x + $w
     $font = $global:TabFont
@@ -113,14 +132,34 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $hint = $prefs.HintColor
     $accent = $prefs.AccentColor
     $surface = $prefs.CardColor
-    Add-CanvasText $Canvas 'Settings' -X $x -Y ($Top+0.84*$unit) -Size (0.51*$unit) -Color $fg -Typeface $font
-    Add-CanvasText $Canvas $prefs.Sections[0] -X $x -Y ($Top+1.55*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
-    Add-CanvasText $Canvas $prefs.Sections[1] -X $x -Y ($Top+4.69*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
+    $hits = [Collections.Generic.List[object]]::new()
+    $hits.Add(@{X=$x;Y=$Top;R=$x+$unit;B=$Top+$unit;Command=10})
+    Add-CanvasText $Canvas '←' -X ($x+0.15*$unit) -Y ($Top+0.70*$unit) -Size (0.46*$unit) -Color $fg -Typeface $font
+    Add-CanvasText $Canvas 'Settings' -X ($x+1.12*$unit) -Y ($Top+0.70*$unit) -Size (0.46*$unit) -Color $fg -Typeface $font
+    $navWidth = if ($wide) { 3.6*$unit } else { $w/2 }
+    for ($i=0; $i -lt 2; $i++) {
+        $nx = if ($wide) { $x } else { $x+$i*$navWidth }
+        $ny = if ($wide) { $Top+(1.18+$i)*$unit } else { $Top+1.05*$unit }
+        $nr = $nx+$navWidth-0.04*$unit
+        $hits.Add(@{X=$nx;Y=$ny;R=$nr;B=$ny+0.94*$unit;Command=8+$i})
+        if ($prefs.Category -eq $i) {
+            Add-CanvasRoundRect $Canvas $nx $ny $nr ($ny+0.94*$unit) (0.11*$unit) -Color $surface
+            Add-CanvasRoundRect $Canvas $nx ($ny+0.22*$unit) ($nx+0.07*$unit) ($ny+0.72*$unit) (0.035*$unit) -Color $accent
+        }
+        Add-CanvasText $Canvas $prefs.Sections[$i] -X ($nx+0.24*$unit) -Y ($ny+0.59*$unit) -Size (0.31*$unit) -Color $fg -Typeface $font
+    }
+    if ($wide) { $x += 4*$unit }
+    $y = if ($wide) { $Top+1.18*$unit } else { $Top+2.24*$unit }
     $names = $prefs.Labels
-    $rows = [float[]]@(1.8,2.96,4.94,6.10,7.26)
-    for ($i=0; $i -lt $rows.Length; $i++) {
-        $y = $Top + $rows[$i]*$unit
-        $rows[$i] = $y
+    $rows = if ($prefs.Category -eq 0) { 0,1 } else { 2,3,4 }
+    foreach ($i in $rows) {
+        if ($i -eq 0) {
+            foreach ($cmd in 5,6,7) {
+                $start = $r-(8-$cmd)*1.1*$unit
+                $hits.Add(@{X=$start;Y=$y;R=$start+1.1*$unit;B=$y+1.1*$unit;Command=$cmd})
+            }
+        }
+        else { $hits.Add(@{X=$x;Y=$y;R=$r;B=$y+1.1*$unit;Command=$i}) }
         Add-CanvasRoundRect $Canvas $x $y $r ($y+1.1*$unit) (0.12*$unit) -Color $surface
         Add-CanvasText $Canvas $names[$i] -X ($x+0.23*$unit) -Y ($y+0.66*$unit) -Size (0.295*$unit) -Color $fg -Typeface $font
         if ($i -eq 0) {
@@ -135,32 +174,29 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
             Add-CanvasRoundRect $Canvas ($r-1.1*$unit) ($y+0.33*$unit) ($r-0.24*$unit) ($y+0.77*$unit) (0.22*$unit) -Color $track
             Add-CanvasCircle $Canvas $cx ($y+0.55*$unit) (0.145*$unit) -Color $thumb
         }
+        $y += 1.18*$unit
     }
-    if ($prefs.Warning) { Add-CanvasText $Canvas $prefs.Warning -X $x -Y ($Top+8.8*$unit) -Size (0.26*$unit) -Color $fg -Typeface $font }
-    $global:SettingsLayout = @{ Left=$x; Right=$r; Rows=$rows; Unit=$unit }
+    if ($prefs.Warning) { Add-CanvasText $Canvas $prefs.Warning -X $x -Y ($y+0.36*$unit) -Size (0.26*$unit) -Color $hint -Typeface $font }
+    $global:SettingsLayout = $hits
 }
 
-function global:Invoke-SettingsTouch([float] $X,[float] $Y) {
-    $layout = $global:SettingsLayout
-    if (!$layout -or $X -lt $layout.Left -or $X -ge $layout.Right) { return }
-    $prefs = $global:ConsoleTabs.Settings
-    for ($i=0; $i -lt $layout.Rows.Length; $i++) {
-        $offset = $Y-$layout.Rows[$i]
-        if ($offset -lt 0 -or $offset -ge 1.1*$layout.Unit) { continue }
-        switch ($i) {
-            0 {
-                $distance = ($layout.Right-$X)/$layout.Unit
-                if ($distance -lt 1.1) { $prefs.Change(7) }
-                elseif ($distance -ge 2.25 -and $distance -lt 3.35) { $prefs.Change(5) }
-                elseif ($distance -lt 2.25) { $prefs.Change(6) }
-                else { return }
-                $global:ConsoleTextSize = $null
-            }
-            default { $prefs.Change($i) }
-        }
-        Request-WindowDraw
-        return
+function global:Get-SettingsHit([float] $X,[float] $Y) {
+    foreach ($hit in $global:SettingsLayout) {
+        if ($X -ge $hit.X -and $X -lt $hit.R -and $Y -ge $hit.Y -and $Y -lt $hit.B) { return $hit.Command }
     }
+    return -1
+}
+
+function global:Invoke-SettingsAction([int] $Command) {
+    $prefs = $global:ConsoleTabs.Settings
+    $global:SettingsPress = -1
+    if ($Command -eq 10) { Switch-ConsoleTab 2; return }
+    if ($Command -in 8,9) { $prefs.Category = $Command-8; $global:SettingsLayout = $null }
+    elseif ($Command -in 1..7) {
+        $prefs.Change($Command)
+        if ($Command -ge 5) { $global:ConsoleTextSize = $null }
+    }
+    Request-WindowDraw
 }
 
 function global:Open-AppMenu {
@@ -264,6 +300,11 @@ Register-WindowDrawHandler {
             }
             else { Add-CanvasText $Canvas '×' -X ($end-0.63*$b) -Y ($base+0.04*$b) -Size (0.44*$b) -Color $fg -Typeface $global:TabFont }
         }
+    }
+    $press = $global:TabPress
+    if ($press.Drag -and $press.Gap -ge $tabs.First -and $press.Gap -le $tabs.First+$tabs.Visible) {
+        $line = $inset.Left+$tabs.Start+($press.Gap-$tabs.First)*$tabs.Width
+        Add-CanvasRoundRect $Canvas ($line-0.018*$b) $top ($line+0.018*$b) $gridTop (0.018*$b) -Color $accent
     }
     $right = $inset.Left + $tabs.Start + $tabs.Visible*$tabs.Width
     if ($tabs.Start) {
@@ -579,9 +620,27 @@ Register-InputHandler -Handle {
             if ($Event.Action -eq 1) { Switch-ConsoleTab 2 }
             return $true
         }
+        if ($global:TabPress -and $Event.KeyCode -in 4,111) {
+            $global:TabPress = $null
+            Request-WindowDraw
+            return $true
+        }
         if ($Event.KeyCode -in 3, 4, 24, 25, 26, 164) { return $false }   # home, back, volume, power, mute stay with Android
         if ($Event.Action -ne 0) { return $true }                          # consume the up of keys we handle
         if ($Event.MetaState -band 0x1000) {
+            if ($Event.KeyCode -in 92,93 -and !($Event.MetaState -band 0x10002)) {
+                $tabs = $global:ConsoleTabs
+                $step = if ($Event.KeyCode -eq 92) { -1 } else { 1 }
+                if ($Event.MetaState -band 1) {
+                    $index = $tabs.Items.IndexOf($tabs.Active)
+                    $gap = if ($step -lt 0) { $index-1 } else { $index+2 }
+                    if ($gap -ge 0 -and $gap -le $tabs.Items.Count) {
+                        Switch-ConsoleTab 8 -Target $tabs.Active -Gap $gap
+                    }
+                }
+                else { Switch-ConsoleTab $step }
+                return $true
+            }
             if ($Event.KeyCode -eq 55) { Switch-ConsoleTab 4; return $true }
             $shift = $Event.MetaState -band 1
             if ($Event.KeyCode -eq 61) { Switch-ConsoleTab (1 - 2*$shift); return $true }
@@ -590,6 +649,8 @@ Register-InputHandler -Handle {
         }
         if ($settingsOpen) {
             if ($Event.KeyCode -eq 111) { Switch-ConsoleTab 2 }
+            elseif ($Event.KeyCode -in 19,21) { Invoke-SettingsAction 8 }
+            elseif ($Event.KeyCode -in 20,22) { Invoke-SettingsAction 9 }
             return $true
         }
         if ($global:ConsoleTabs.Active.App) {
@@ -652,39 +713,67 @@ Register-InputHandler -Handle {
     }
     if ($null -eq $l) { return $true }
     $bar = $global:ConsoleBar
-    if ($Event.Action -eq 0 -and $Event.Y -ge $bar.Top -and $Event.Y -lt $l.Top) {
-        $g.Mode = 'done'
-        if ($bar.Tab -ne $global:ConsoleTabs.Active) { return $true }
-        $tabs = $global:ConsoleTabs
-        if ($Event.X -ge $bar.Gear) { Open-AppMenu; return $true }
-        $x = $Event.X - $l.Left
-        $right = $tabs.Start + $tabs.Visible*$tabs.Width
-        $target = $tabs.Hit($x)
-        if ($target) {
-            if ($target -ne $tabs.Active) {
-                Stop-LooperTimer
-                $g.LastTapTicks = 0L
-                if ($target -eq $tabs.Settings) { Switch-ConsoleTab 4; return $true }
-                if ($global:EditorTab) { Hide-WorkspaceKeyboard }
-                $tabs.Select($target)
-                $global:ConsoleAtWall = $false
-                Request-WindowDraw
+    if ($Event.Action -eq 0) {
+        $global:TabPress = $null
+        if ($Event.Y -ge $bar.Top -and $Event.Y -lt $l.Top) {
+            $g.Mode = 'done'
+            if ($bar.Tab -ne $global:ConsoleTabs.Active) { return $true }
+            $tabs = $global:ConsoleTabs
+            if ($Event.X -ge $bar.Gear) { Open-AppMenu; return $true }
+            $x = $Event.X - $l.Left
+            $right = $tabs.Start + $tabs.Visible*$tabs.Width
+            $target = $tabs.Hit($x)
+            if ($target) {
+                $edge = $tabs.Start + ($tabs.Items.IndexOf($target)-$tabs.First+1)*$tabs.Width
+                $action = $target -eq $tabs.Active -and ($tabs.CanClose() -or $bar.Busy) -and $x -ge $edge-$tabs.Button
+                $global:TabPress = @{ Target=$target; Owner=$tabs.Active; X=$x; Y=$Event.Y; Edge=$edge
+                    Action=$action; Busy=$bar.Busy; Drag=$false; Gap=-1; Width=$tabs.Width; First=$tabs.First
+                    Left=$l.Left; Top=$l.Top; Count=$tabs.Items.Count }
             }
-            elseif ($x -ge $tabs.Start + ($tabs.Items.IndexOf($target)-$tabs.First+1)*$tabs.Width - $tabs.Button -and
-                    ($tabs.CanClose() -or $bar.Busy)) {
-                if ($bar.Busy) { if ($target.Busy()) { Switch-ConsoleTab 3 } }
-                else { Switch-ConsoleTab 2 }
-            }
-            elseif (!$settingsOpen) { Switch-ConsoleKeyboard }
+            elseif ($x -lt $tabs.Start) { Switch-ConsoleTab -1 }
+            elseif ($x -lt $right+$tabs.Start) { Switch-ConsoleTab 1 }
+            elseif ($x -lt $right+$tabs.Start+$tabs.Button) { Switch-ConsoleTab 0 }
+            return $true
         }
-        elseif ($x -lt $tabs.Start) { Switch-ConsoleTab -1 }
-        elseif ($x -lt $right+$tabs.Start) { Switch-ConsoleTab 1 }
-        elseif ($x -lt $right+$tabs.Start+$tabs.Button) { Switch-ConsoleTab 0 }
+    }
+    elseif ($global:TabPress) {
+        $tabs = $global:ConsoleTabs
+        $press = $global:TabPress
+        $x = $Event.X-$l.Left
+        if ($Event.Pointers -gt 1 -or $Event.Action -eq 3 -or $press.Owner -ne $tabs.Active -or
+            $press.Width -ne $tabs.Width -or $press.First -ne $tabs.First -or $press.Count -ne $tabs.Items.Count -or
+            $press.Left -ne $l.Left -or $press.Top -ne $l.Top) { $press.Cancel = $true; $press.Gap = -1 }
+        $inside = $Event.Y -ge $bar.Top -and $Event.Y -lt $l.Top -and $x -ge 0 -and $Event.X -lt $bar.Gear
+        if (!$press.Cancel -and !$press.Action -and
+            ([Math]::Abs($x-$press.X)+[Math]::Abs($Event.Y-$press.Y)) -ge 0.18*$tabs.Button) { $press.Drag = $true }
+        if ($press.Drag) {
+            $press.Gap = if ($inside -and !$press.Cancel) { $tabs.DropIndex($x) } else { -1 }
+            Request-WindowDraw
+        }
+        if ($Event.Action -in 1,3) {
+            $global:TabPress = $null
+            if (!$inside -or $press.Cancel) { return $true }
+            $target = $press.Target
+            if ($press.Drag) { Switch-ConsoleTab 8 -Target $target -Gap $press.Gap }
+            elseif ($tabs.Hit($x) -eq $target) {
+                if ($press.Action) {
+                    if ($x -ge $press.Edge-$tabs.Button -and $press.Busy -eq $target.Busy()) {
+                        if ($press.Busy) { Switch-ConsoleTab 3 } else { Switch-ConsoleTab 2 }
+                    }
+                }
+                elseif ($target -eq $tabs.Settings) { Switch-ConsoleTab 4 }
+                elseif ($target -ne $tabs.Active) { Switch-ConsoleTab 7 -Target $target }
+                elseif (!$settingsOpen) { Switch-ConsoleKeyboard }
+            }
+        }
         return $true
     }
     if ($global:ConsoleBar.Tab -ne $global:ConsoleTabs.Active) { return $true }
     if ($settingsOpen) {
-        if ($Event.Action -eq 0) { Invoke-SettingsTouch $Event.X $Event.Y }
+        $command = Get-SettingsHit $Event.X $Event.Y
+        if ($Event.Action -eq 0) { $global:SettingsPress = $command }
+        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1 -or $command -ne $global:SettingsPress) { $global:SettingsPress = -1 }
+        elseif ($Event.Action -eq 1 -and $command -gt 0) { Invoke-SettingsAction $command }
         return $true
     }
     $view = $global:ConsoleTabs.Active
