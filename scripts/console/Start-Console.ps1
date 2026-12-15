@@ -16,6 +16,7 @@ Import-Module ([IO.Path]::Combine($PSScriptRoot, 'ConsoleSession.psm1'))
 Initialize-AndroidCanvas -NativeActivity $NativeActivityHandle
 $global:TabFont = Get-AndroidSystemTypeface SANS_SERIF
 $global:ConsoleTabs = New-ConsoleTabs
+$global:ConsoleTabs.Settings.Load([IO.Path]::Combine([AppContext]::BaseDirectory,'workspace.prefs'))
 $nativeError = $null
 $nativeModule = [IO.Path]::Combine($PSScriptRoot, 'ConsoleNative.psm1')
 $sessionOptions = @{}
@@ -41,16 +42,89 @@ function global:Switch-ConsoleTab([int] $Action) {
         switch ($Action) {
             0 { Open-ConsoleTab }
             2 { [void]$global:ConsoleTabs.Close() }
+            4 {
+                $global:ConsoleTabs.OpenSettings()
+                Hide-SoftKeyboard
+                $global:ConsoleKeyboard = $false
+            }
             3 { Stop-ConsoleSubmission $global:ConsoleTabs.Active.Session }
             default { $global:ConsoleTabs.Cycle($Action) }
         }
     }
-    catch { $global:ConsoleTabs.Active.Model.Write('Error', "$($_.Exception.Message)`n") }
+    catch {
+        if ($global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings) { $global:ConsoleTabs.Settings.Warning = 'Could not open session' }
+        else { $global:ConsoleTabs.Active.Model.Write('Error', "$($_.Exception.Message)`n") }
+    }
     $global:ConsoleAtWall = $false
     Request-WindowDraw
 }
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
+}
+
+function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [float] $Width, [float] $Height, [float] $Button) {
+    $prefs = $global:ConsoleTabs.Settings
+    $unit = [Math]::Min([double]$Button, $Height / 8)
+    $w = [Math]::Min($Width - 0.64*$unit, 12*$unit)
+    $x = $Left + ($Width-$w)/2
+    $r = $x + $w
+    $font = $global:TabFont
+    $fg = ConvertTo-CanvasColor 0xf5f5f5
+    $hint = ConvertTo-CanvasColor 0xbbbbbf
+    $accent = ConvertTo-CanvasColor 0x60cdff
+    $surface = ConvertTo-CanvasColor 0x303030
+    Add-CanvasText $Canvas 'Settings' -X $x -Y ($Top+0.84*$unit) -Size (0.51*$unit) -Color $fg -Typeface $font
+    Add-CanvasText $Canvas 'Appearance' -X $x -Y ($Top+1.55*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
+    Add-CanvasText $Canvas 'Feedback' -X $x -Y ($Top+4.69*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
+    $names = 'Text size','Syntax highlighting','Scroll boundary sound','Touch vibration'
+    $states = $false,$prefs.Highlight,$prefs.Sound,$prefs.Haptics
+    $rows = [float[]]@(1.8,2.96,4.94,6.10)
+    for ($i=0; $i -lt $rows.Length; $i++) {
+        $y = $Top + $rows[$i]*$unit
+        $rows[$i] = $y
+        Add-CanvasRoundRect $Canvas $x $y $r ($y+1.1*$unit) (0.12*$unit) -Color $surface
+        Add-CanvasText $Canvas $names[$i] -X ($x+0.23*$unit) -Y ($y+0.66*$unit) -Size (0.295*$unit) -Color $fg -Typeface $font
+        if ($i -eq 0) {
+            Add-CanvasText $Canvas '−' -X ($r-2.97*$unit) -Y ($y+0.69*$unit) -Size (0.42*$unit) -Color $accent -Typeface $font
+            Add-CanvasText $Canvas "$($prefs.Zoom)%" -X ($r-1.99*$unit) -Y ($y+0.66*$unit) -Size (0.29*$unit) -Color $fg -Typeface $font
+            Add-CanvasText $Canvas '+' -X ($r-0.66*$unit) -Y ($y+0.69*$unit) -Size (0.42*$unit) -Color $accent -Typeface $font
+        }
+        else {
+            $track = if ($states[$i]) { $accent } else { ConvertTo-CanvasColor 0x686868 }
+            $thumb = if ($states[$i]) { ConvertTo-CanvasColor 0x122638 } else { $fg }
+            $cx = if ($states[$i]) { $r-0.46*$unit } else { $r-0.88*$unit }
+            Add-CanvasRoundRect $Canvas ($r-1.1*$unit) ($y+0.33*$unit) ($r-0.24*$unit) ($y+0.77*$unit) (0.22*$unit) -Color $track
+            Add-CanvasCircle $Canvas $cx ($y+0.55*$unit) (0.145*$unit) -Color $thumb
+        }
+    }
+    if ($prefs.Warning) { Add-CanvasText $Canvas $prefs.Warning -X $x -Y ($Top+7.73*$unit) -Size (0.26*$unit) -Color $fg -Typeface $font }
+    $global:SettingsLayout = @{ Left=$x; Right=$r; Rows=$rows; Unit=$unit }
+}
+
+function global:Invoke-SettingsTouch([float] $X,[float] $Y) {
+    $layout = $global:SettingsLayout
+    if (!$layout -or $X -lt $layout.Left -or $X -ge $layout.Right) { return }
+    $prefs = $global:ConsoleTabs.Settings
+    for ($i=0; $i -lt $layout.Rows.Length; $i++) {
+        $offset = $Y-$layout.Rows[$i]
+        if ($offset -lt 0 -or $offset -ge 1.1*$layout.Unit) { continue }
+        switch ($i) {
+            0 {
+                $distance = ($layout.Right-$X)/$layout.Unit
+                if ($distance -lt 1.1) { $prefs.Zoom = [Math]::Min(180,$prefs.Zoom+10) }
+                elseif ($distance -ge 2.25 -and $distance -lt 3.35) { $prefs.Zoom = [Math]::Max(60,$prefs.Zoom-10) }
+                elseif ($distance -lt 2.25) { $prefs.Zoom = 100 }
+                else { return }
+                $global:ConsoleTextSize = $null
+            }
+            1 { $prefs.Highlight = !$prefs.Highlight }
+            2 { $prefs.Sound = !$prefs.Sound }
+            3 { $prefs.Haptics = !$prefs.Haptics }
+        }
+        $prefs.Save()
+        Request-WindowDraw
+        return
+    }
 }
 
 Register-WindowDrawHandler {
@@ -61,36 +135,20 @@ Register-WindowDrawHandler {
     $bar = [float][Math]::Min($areaH / 5, [Math]::Min($size.Width,$size.Height) / 8)
     $gridTop = $inset.Top + $bar
     $areaH -= $bar
-    if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30) }
-    $textSize = [float]$global:ConsoleTextSize
-    $cell = Get-TextCell $textSize
-    # The grid always fits the visible area: whole cells only, nothing off the surface, no scroll bars.
-    $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
-    $m = $global:ConsoleTabs.Active.Model
-    if ($m.GetCols() -ne $cols -or $m.GetRows() -ne $rows) { $m.Resize($cols, $rows) }   # reflow
-    $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText()))   # the prompt line, highlighted by SMA's tokens
-    $frame = New-ConsoleFrame $m
-    [void]$m.Compose($frame)
-    $cw = [float]$cell.Width; $ch = [float]$cell.Height
-    Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor 0x0c0c0c)
-    foreach ($op in (Compare-ConsoleFrame -Previous $null -Next $frame -Columns $m.GetCols() -Rows $m.GetRows())) {
-        $x = [float]($inset.Left + $op.Col * $cw); $y = [float]($gridTop + $op.Row * $ch)
-        if ($op.Kind -eq 'fill') {
-            Add-CanvasRect $Canvas $x $y ([float]($x + $op.Count * $cw)) ([float]($y + $ch)) -Color (ConvertTo-CanvasColor $op.Bg)
-        }
-        elseif ($op.Text.Trim().Length -gt 0) {
-            Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
-        }
-    }
     $tabs = $global:ConsoleTabs
-    $tabs.Arrange($areaW, $bar)
+    $settingsOpen = $tabs.Active -eq $tabs.Settings
+    $background = if ($settingsOpen) { 0x202020 } else { 0x0c0c0c }
+    Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor $background)
+    $gear = [float][Math]::Min($bar,$areaW/7)
+    $gearLeft = $inset.Left+$areaW-$gear
+    $tabs.Arrange(($areaW-$gear), $bar)
     $b = $tabs.Button
     $top = $inset.Top + 0.12*$bar
     $base = $top + 0.55*$bar
     $fg = ConvertTo-CanvasColor 0xf5f5f5
     $muted = ConvertTo-CanvasColor 0xbdbdbd
     $accent = ConvertTo-CanvasColor 0x60cdff
-    $global:ConsoleBar = @{ Top = $inset.Top; Tab = $tabs.Active; Busy = $tabs.Active.Busy() }
+    $global:ConsoleBar = @{ Top = $inset.Top; Gear = $gearLeft; Tab = $tabs.Active; Busy = $tabs.Active.Busy() }
     Add-CanvasRect $Canvas $inset.Left $inset.Top ($inset.Left + $areaW) $gridTop -Color (ConvertTo-CanvasColor 0x202020)
     for ($i = 0; $i -lt $tabs.Visible; $i++) {
         $tab = $tabs.Items[$tabs.First+$i]
@@ -105,7 +163,7 @@ Register-WindowDrawHandler {
         if ($selected) {
             Add-CanvasRoundRect $Canvas ($x+0.24*$b) ($bottom-0.05*$b) ($end-0.24*$b) $bottom (0.025*$b) -Color $accent
         }
-        $action = $selected -and ($tabs.Items.Count -gt 1 -or $tab.Busy())
+        $action = $selected -and ($tabs.CanClose() -or $tab.Busy())
         $labelWidth = $tabs.Width - 0.42*$b
         if ($action) { $labelWidth -= $b }
         $title = $tab.Caption
@@ -127,6 +185,32 @@ Register-WindowDrawHandler {
         Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
     }
     Add-CanvasText $Canvas '+' -X ($right+$tabs.Start+0.36*$b) -Y ($base+0.04*$b) -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+    Add-CanvasText $Canvas '⚙' -X ($gearLeft+0.25*$gear) -Y ($base+0.05*$gear) -Size (0.48*$gear) -Color $fg -Typeface $global:TabFont
+    if ($settingsOpen) {
+        $global:ConsoleLayout = @{ Left = $inset.Left; Top = $gridTop }
+        Show-WorkspaceSettings $Canvas $inset.Left $gridTop $areaW $areaH $gear
+        return
+    }
+    if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30 * $tabs.Settings.Zoom / 100) }
+    $textSize = [float]$global:ConsoleTextSize
+    $cell = Get-TextCell $textSize
+    # The grid always fits the visible area: whole cells only, nothing off the surface, no scroll bars.
+    $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
+    $m = $global:ConsoleTabs.Active.Model
+    if ($m.GetCols() -ne $cols -or $m.GetRows() -ne $rows) { $m.Resize($cols, $rows) }   # reflow
+    if ($tabs.Settings.Highlight) { $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText())) } else { $m.SetEditorColors($null) }   # the prompt line, highlighted by SMA's tokens
+    $frame = New-ConsoleFrame $m
+    [void]$m.Compose($frame)
+    $cw = [float]$cell.Width; $ch = [float]$cell.Height
+    foreach ($op in (Compare-ConsoleFrame -Previous $null -Next $frame -Columns $m.GetCols() -Rows $m.GetRows())) {
+        $x = [float]($inset.Left + $op.Col * $cw); $y = [float]($gridTop + $op.Row * $ch)
+        if ($op.Kind -eq 'fill') {
+            Add-CanvasRect $Canvas $x $y ([float]($x + $op.Count * $cw)) ([float]($y + $ch)) -Color (ConvertTo-CanvasColor $op.Bg)
+        }
+        elseif ($op.Text.Trim().Length -gt 0) {
+            Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
+        }
+    }
     # The progress row: the first row whose first cell has palette background 11.
     $progressRow = -1
     for ($r = 0; $r -lt $m.GetRows(); $r++) { $w2 = $frame[($r * $m.GetCols()) * 3 + 2]; if ((($w2 -shr 24) -band 3) -eq 1 -and ($w2 -band 0xff) -eq 11) { $progressRow = $r; break } }
@@ -161,8 +245,8 @@ for ($i = 0; $i -lt $n; $i++) {
 }
 for ($i = 0; $i -lt $n; $i++) { $global:ConsoleThud[$i] = [float](0.98 * $global:ConsoleThud[$i] / $peak) }   # peak at -0.2 dBFS
 function global:Invoke-ConsoleWall {
-    try { Invoke-HapticFeedback -Constant 'GESTURE_THRESHOLD_ACTIVATE' } catch { Invoke-HapticFeedback -Constant 'REJECT' }
-    [void](Write-AudioOutput -Samples $global:ConsoleThud)
+    if ($global:ConsoleTabs.Settings.Haptics) { try { Invoke-HapticFeedback -Constant 'GESTURE_THRESHOLD_ACTIVATE' } catch { Invoke-HapticFeedback -Constant 'REJECT' } }
+    if ($global:ConsoleTabs.Settings.Sound) { [void](Write-AudioOutput -Samples $global:ConsoleThud) }
 }
 Write-AndroidLog ("CONSOLE audio {0} Hz, thud {1} frames" -f $rate, $n)
 $global:ConsoleDirty = $false; $global:ConsoleAtWall = $false
@@ -184,7 +268,8 @@ function global:Invoke-ConsoleCommand {
     if ($global:ConsoleTabs.Active.Session.Invocation) { return }
     $m = $global:ConsoleTabs.Active.Model
     $cmd = $m.Submit()
-    $m.Write('Output', "PS> $(Format-ConsoleHighlight $cmd)`n")
+    $echo = if ($global:ConsoleTabs.Settings.Highlight) { Format-ConsoleHighlight $cmd } else { $cmd }
+    $m.Write('Output', "PS> $echo`n")
     if ($cmd.Trim().Length -gt 0) {
         try {
             Start-ConsoleSubmission $global:ConsoleTabs.Active.Session -Text $cmd -Width $m.GetCols()
@@ -200,7 +285,7 @@ $global:ConsoleKeyboard = $false
 function global:Switch-ConsoleKeyboard {
     if ($global:ConsoleKeyboard) { Hide-SoftKeyboard } else { Show-SoftKeyboard }
     $global:ConsoleKeyboard = -not $global:ConsoleKeyboard
-    Invoke-HapticFeedback
+    if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
 }
 
 # Holds, timed by the looper timer (no polling):
@@ -211,29 +296,40 @@ Register-LooperTimer -OnElapsed {
     $g = $global:G
     switch ($g.Mode) {
         'pending' {
-            $g.Mode = 'done'; Invoke-HapticFeedback
+            $g.Mode = 'done'; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
             $text = Get-AndroidClipboard
             if ($text.Length -gt 0) { $global:ConsoleTabs.Active.Model.EditorInsert($text) }
             Write-AndroidLog ("CONSOLE PASTED {0} chars" -f $text.Length); Request-WindowDraw
         }
-        'pending2' { $g.Mode = 'done'; Invoke-HapticFeedback; Invoke-ConsoleCommand; Request-WindowDraw }
+        'pending2' { $g.Mode = 'done'; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }; Invoke-ConsoleCommand; Request-WindowDraw }
         'two' { $g.Mode = 'twodone'; Switch-ConsoleKeyboard }
     }
 }
 $global:G.LastTapTicks = 0L; $global:G.LastTapX = 0.0; $global:G.LastTapY = 0.0; $global:G.TpAcc = 0.0
 Register-InputHandler -Handle {
     param($Event)
-    $g = $global:G; $l = $global:ConsoleLayout; $m = $global:ConsoleTabs.Active.Model
+    $g = $global:G; $l = $global:ConsoleLayout
+    $settingsOpen = $global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings
+    if (!$settingsOpen) { $m = $global:ConsoleTabs.Active.Model }
     # --- keys (hardware keyboard, or the soft keyboard's key events) ---
     if ($Event.Type -eq 'key') {
         if ($global:ConsoleKeyLog) { Write-AndroidLog ("KEY action {0} code {1} unicode {2} meta {3}" -f $Event.Action, $Event.KeyCode, $Event.Unicode, $Event.MetaState) }
+        if ($settingsOpen -and $Event.KeyCode -eq 4) {
+            if ($Event.Action -eq 1) { Switch-ConsoleTab 2 }
+            return $true
+        }
         if ($Event.KeyCode -in 3, 4, 24, 25, 26, 164) { return $false }   # home, back, volume, power, mute stay with Android
         if ($Event.Action -ne 0) { return $true }                          # consume the up of keys we handle
         if ($Event.MetaState -band 0x1000) {
+            if ($Event.KeyCode -eq 55) { Switch-ConsoleTab 4; return $true }
             $shift = $Event.MetaState -band 1
             if ($Event.KeyCode -eq 61) { Switch-ConsoleTab (1 - 2*$shift); return $true }
             if ($shift -and $Event.KeyCode -eq 48) { Switch-ConsoleTab 0; return $true }
             if ($shift -and $Event.KeyCode -eq 51) { Switch-ConsoleTab 2; return $true }
+        }
+        if ($settingsOpen) {
+            if ($Event.KeyCode -eq 111) { Switch-ConsoleTab 2 }
+            return $true
         }
         if ($global:ConsoleTabs.Active.Session.Invocation -and ($Event.KeyCode -eq 111 -or
             ($Event.KeyCode -eq 31 -and ($Event.MetaState -band 0x1000)))) {
@@ -264,6 +360,7 @@ Register-InputHandler -Handle {
         $g.Mode = 'done'
         if ($bar.Tab -ne $global:ConsoleTabs.Active) { return $true }
         $tabs = $global:ConsoleTabs
+        if ($Event.X -ge $bar.Gear) { Switch-ConsoleTab 4; return $true }
         $x = $Event.X - $l.Left
         $right = $tabs.Start + $tabs.Visible*$tabs.Width
         $target = $tabs.Hit($x)
@@ -271,20 +368,26 @@ Register-InputHandler -Handle {
             if ($target -ne $tabs.Active) {
                 Stop-LooperTimer
                 $g.LastTapTicks = 0L
+                if ($target -eq $tabs.Settings) { Switch-ConsoleTab 4; return $true }
                 $tabs.Active = $target
                 $global:ConsoleAtWall = $false
                 Request-WindowDraw
             }
             elseif ($x -ge $tabs.Start + ($tabs.Items.IndexOf($target)-$tabs.First+1)*$tabs.Width - $tabs.Button -and
-                    ($tabs.Items.Count -gt 1 -or $bar.Busy)) {
+                    ($tabs.CanClose() -or $bar.Busy)) {
                 if ($bar.Busy) { if ($target.Busy()) { Switch-ConsoleTab 3 } }
                 else { Switch-ConsoleTab 2 }
             }
-            else { Switch-ConsoleKeyboard }
+            elseif (!$settingsOpen) { Switch-ConsoleKeyboard }
         }
         elseif ($x -lt $tabs.Start) { Switch-ConsoleTab -1 }
         elseif ($x -lt $right+$tabs.Start) { Switch-ConsoleTab 1 }
         elseif ($x -lt $right+$tabs.Start+$tabs.Button) { Switch-ConsoleTab 0 }
+        return $true
+    }
+    if ($global:ConsoleBar.Tab -ne $global:ConsoleTabs.Active) { return $true }
+    if ($settingsOpen) {
+        if ($Event.Action -eq 0) { Invoke-SettingsTouch $Event.X $Event.Y }
         return $true
     }
     # --- mouse (AINPUT_SOURCE_MOUSE 0x2002): drag selects, right click pastes, wheel scrolls ---
@@ -402,7 +505,7 @@ Register-InputHandler -Handle {
         { $_ -eq 1 -or $_ -eq 3 } {   # UP, CANCEL
             Stop-LooperTimer
             if ($g.Mode -eq 'select' -and $Event.Action -eq 1) {
-                $text = $m.SelectionText(); Set-AndroidClipboard -Text $text; Invoke-HapticFeedback
+                $text = $m.SelectionText(); Set-AndroidClipboard -Text $text; if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
                 Write-AndroidLog ("CONSOLE COPIED {0} chars, {1}" -f $text.Length, $(if ($g.ByLine) { 'lines' } else { 'characters' }))
             }
             elseif ($g.Mode -in 'pending', 'pending2') {   # a tap: clears a selection, and arms tap-then-hold

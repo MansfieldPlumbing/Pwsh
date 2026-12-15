@@ -155,5 +155,12 @@ One tab stays open. Hardware keys include Ctrl+Shift+T, Ctrl+Shift+W,
 Ctrl+Tab and Ctrl+Shift+Tab. Tabs last for the current activity.
 
 The strip uses Canvas coordinates and system text independent of terminal
-zoom. Its layout and hit testing accept workspace tabs. The Android
-content area currently hosts only console views.
+zoom. Tap the gear or press Ctrl+, for Settings. This graphical tab has
+no terminal model or worker. Running commands continue in their own tabs.
+The last console stays open even with Settings visible.
+
+Text size adjusts the shared console scale. Tap the percentage to restore
+100%. Pinch zoom remains temporary. Syntax highlighting affects the prompt
+and newly submitted commands. Scroll boundary audio and touch vibration
+are independent. Changes are saved in the app's private workspace.prefs
+file. A warning appears if persistence fails.

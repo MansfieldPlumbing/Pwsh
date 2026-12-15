@@ -7,6 +7,42 @@ class WorkspaceTab {
     [void] Close() {}
 }
 
+class SettingsTab : WorkspaceTab {
+    [int] $Zoom = 100
+    [bool] $Highlight = $true
+    [bool] $Sound = $true
+    [bool] $Haptics = $true
+    [string] $Path
+    [string] $Warning
+
+    SettingsTab() { $this.Caption = 'Settings' }
+
+    [void] Load([string] $File) {
+        $this.Path = $File
+        if (![IO.File]::Exists($File)) { return }
+        try {
+            $bytes = [IO.File]::ReadAllBytes($File)
+            if ($bytes.Length -ne 5 -or $bytes[0] -ne 1 -or $bytes[1] -lt 60 -or $bytes[1] -gt 180 -or
+                $bytes[2] -gt 1 -or $bytes[3] -gt 1 -or $bytes[4] -gt 1) { throw 'Invalid preferences' }
+            $this.Zoom = $bytes[1]
+            $this.Highlight = $bytes[2]
+            $this.Sound = $bytes[3]
+            $this.Haptics = $bytes[4]
+        }
+        catch { $this.Warning = 'Could not read preferences' }
+    }
+
+    [void] Save() {
+        try {
+            $temp = $this.Path + '.tmp'
+            [IO.File]::WriteAllBytes($temp, [byte[]]@(1,$this.Zoom,$this.Highlight,$this.Sound,$this.Haptics))
+            [IO.File]::Move($temp,$this.Path,$true)
+            $this.Warning = ''
+        }
+        catch { $this.Warning = 'Changes apply until restart' }
+    }
+}
+
 class ConsoleTab : WorkspaceTab {
     [ConsoleModel] $Model
     [hashtable] $Session
@@ -58,8 +94,10 @@ class TabStrip {
         $this.Active = $this.Items[($this.Items.IndexOf($this.Active) + $Step % $count + $count) % $count]
     }
 
+    [bool] CanClose() { return $this.Items.Count -gt 1 }
+
     [bool] Close() {
-        if ($this.Items.Count -le 1 -or $this.Active.Busy()) { return $false }
+        if (!$this.CanClose() -or $this.Active.Busy()) { return $false }
         $index = $this.Items.IndexOf($this.Active)
         $this.Active.Close()
         $this.Items.RemoveAt($index)
@@ -70,6 +108,18 @@ class TabStrip {
 }
 
 class ConsoleTabs : TabStrip {
+    [SettingsTab] $Settings = [SettingsTab]::new()
+
+    [void] OpenSettings() {
+        if ($this.Items.Contains($this.Settings)) { $this.Active = $this.Settings }
+        else { $this.Add($this.Settings) }
+    }
+
+    [bool] CanClose() {
+        return $this.Items.Count -gt 1 -and ($this.Active -eq $this.Settings -or
+            $this.Items.Count -gt 2 -or !$this.Items.Contains($this.Settings))
+    }
+
     [bool] Drain() {
         $pending = $false
         foreach ($tab in $this.Items) {

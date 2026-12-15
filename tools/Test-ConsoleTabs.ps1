@@ -42,8 +42,38 @@ try {
     if (-not $tabs.Close() -or $tabs.Active -ne $b) { throw 'Previous focus lost' }
     if (-not $tabs.Close() -or $b.Session.Runspace -or $tabs.Active -ne $a -or $tabs.Close()) { throw 'Close failed' }
     'PASS previous focus, worker disposal and last tab retained'
+    Start-ConsoleSubmission $a.Session -Text '$n++' -Width 80
+    $tabs.OpenSettings()
+    $tabs.OpenSettings()
+    Wait-ConsoleTabs
+    if ($tabs.Items.Count -ne 2 -or $tabs.Active -ne $tabs.Settings -or
+        $a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 42) { throw 'Background submission lost' }
+    $tabs.Cycle(-1)
+    if ($tabs.Close()) { throw 'Closed last console behind settings' }
+    $tabs.OpenSettings()
+    if (!$tabs.Close() -or $tabs.Active -ne $a) { throw 'Settings close lost focus' }
+    'PASS singleton graphical tab, worker drain, last console and focus'
+    $file = [IO.Path]::GetTempFileName()
+    try {
+        $prefs = $tabs.Settings
+        $prefs.Load($file)
+        if (!$prefs.Warning) { throw 'Empty preference file accepted' }
+        $prefs.Zoom = 130
+        $prefs.Highlight = $false
+        $prefs.Haptics = $false
+        $prefs.Save()
+        $reloaded = (New-ConsoleTabs).Settings
+        $reloaded.Load($file)
+        if ($reloaded.Zoom -ne 130 -or $reloaded.Highlight -or $reloaded.Haptics -or !$reloaded.Sound -or
+            $reloaded.Warning) { throw 'Preferences changed on reload' }
+        [IO.File]::WriteAllBytes($file,[byte[]]@(1,120,1,2,0))
+        $reloaded.Load($file)
+        if (!$reloaded.Warning -or $reloaded.Zoom -ne 130) { throw 'Invalid state partially applied' }
+        'PASS preference roundtrip and rejection of malformed state'
+    }
+    finally { [IO.File]::Delete($file) }
 }
 finally {
-    foreach ($tab in $tabs.Items) { Close-ConsoleSession $tab.Session }
+    foreach ($tab in $tabs.Items) { $tab.Close() }
     Wait-ConsoleTabs
 }
