@@ -59,8 +59,7 @@ class TabStrip {
 
     [void] Add([WorkspaceTab] $Tab) {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
-        $Tab.Id = $this.NextId
-        $this.NextId = $this.NextId + 1
+        $Tab.Id = $this.NextId++
         $this.Items.Add($Tab)
         $this.Select($Tab)
     }

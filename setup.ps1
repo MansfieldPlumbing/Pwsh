@@ -2727,6 +2727,11 @@ function New-PscWorkspaceImages {
             'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr')
     $type = $workspace.Assembly.GetType('ConsoleTabs',$true)
     if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing workspace entry.' }
+    # The first workspace exposed an older compiler returning the new value
+    # from postfix ++. Refuse that compiler before assembling the APK.
+    $tabs = [Activator]::CreateInstance($type)
+    $tabs.OpenSettings()
+    if ($tabs.Active.Id -ne 1) { throw 'PSC did not preserve postfix tab allocation. Run tools/Test-PscUnary.ps1.' }
     $script:ConsoleScriptBytes = $terminal.Script
     return [pscustomobject]@{ Workspace=$workspace.Bytes; Terminal=$terminal.Bytes; Type=$type }
 }

@@ -25,6 +25,11 @@ needs SMA for window and input callbacks, drawing and session dispatch.
 The sections below describe the original target design where it goes beyond
 this checkpoint.
 
+The tested compiler is MansfieldPlumbing/PSC 3df98d2. The original tab
+allocator uses postfix increment. Run `./tools/Test-PscUnary.ps1 -PscPath <path-to-PSC.ps1>`
+to compare the compiler against PowerShell for locals, members, indexed
+updates and nullable values, and verify deterministic emission.
+
 Run `./tools/Test-PscWorkspace.ps1 -PscPath <path-to-PSC.ps1>` in a fresh
 PowerShell 7.7 process. It exercises the packaged script boundaries, tab
 and PTY suites, terminal vectors and a synthetic JNI table. For a direct
