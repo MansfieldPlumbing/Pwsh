@@ -2986,19 +2986,46 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrProperty $errorVar (Get-ExactProperty ([Exception]) 'HResult')))))
         # Android does not supply HOME. SMA's fallback lives under Android's
         # setgid cache and can fail its exact-mode check during log startup.
-        $appHome = [Linq.Expressions.Expression]::Variable([string], 'appHome')
-        $homeName = New-ClrConstant 'HOME' ([string])
+        $pathName = [Linq.Expressions.Expression]::Parameter([string], 'name')
+        $pathValue = [Linq.Expressions.Expression]::Parameter([string], 'path')
+        $privateMode = New-ClrConstant ([IO.UnixFileMode]'UserRead,UserWrite,UserExecute') ([IO.UnixFileMode])
         $setEnvironment = Get-ExactMethod ([Environment]) 'SetEnvironmentVariable' @([string], [string])
-        $initializeHome = [Linq.Expressions.Expression]::IfThen(
+        $setDefaultPath = Add-PersistedMethod $nativeHostType 'SetDefaultDirectory' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([void]) @([string], [string]) `
+            ([Action[string,string]]) @($pathName, $pathValue) ([Linq.Expressions.Expression]::IfThen(
             (New-StaticCall (Get-ExactMethod ([string]) 'IsNullOrEmpty' @([string])) @(
-                (New-StaticCall (Get-ExactMethod ([Environment]) 'GetEnvironmentVariable' @([string])) @($homeName)))),
-            (New-ClrBlock @($appHome) @(
-                (New-ClrAssign $appHome (New-StaticCall (Get-ExactMethod ([IO.Path]) 'Combine' @([string], [string])) @(
-                    (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')),
-                    (New-ClrConstant 'home' ([string]))))),
+                (New-StaticCall (Get-ExactMethod ([Environment]) 'GetEnvironmentVariable' @([string])) @($pathName)))),
+            (New-ClrBlock @() @(
                 (New-StaticCall (Get-ExactMethod ([IO.Directory]) 'CreateDirectory' @([string], [IO.UnixFileMode])) @(
-                    $appHome, (New-ClrConstant ([IO.UnixFileMode]'UserRead,UserWrite,UserExecute') ([IO.UnixFileMode])))),
-                (New-StaticCall $setEnvironment @($homeName, $appHome)))))
+                    $pathValue, $privateMode)),
+                # Cache children can inherit setgid even when mkdir requests 0700.
+                (New-StaticCall (Get-ExactMethod ([IO.File]) 'SetUnixFileMode' @([string], [IO.UnixFileMode])) @($pathValue, $privateMode)),
+                (New-StaticCall $setEnvironment @($pathName, $pathValue))))))
+
+        $privateFiles = [Linq.Expressions.Expression]::Variable([string], 'privateFiles')
+        $privateCache = [Linq.Expressions.Expression]::Variable([string], 'privateCache')
+        $combinePath = Get-ExactMethod ([IO.Path]) 'Combine' @([string], [string])
+        # NativeActivity.internalDataPath is Context.getFilesDir(). Android
+        # places files and cache under the same package data directory.
+        $getDataDirectory = New-StaticCall (Get-ExactMethod ([IO.Directory]) 'GetParent' @([string])) @($privateFiles)
+        $getCacheDirectory = New-StaticCall $combinePath @(
+            (New-ClrProperty $getDataDirectory (Get-ExactProperty ([IO.DirectoryInfo]) 'FullName')),
+            (New-ClrConstant 'cache' ([string])))
+        $setPrivateDirectory = {
+            param([string] $Name, [Linq.Expressions.Expression] $Root, [string] $Leaf)
+            New-StaticCall $setDefaultPath @(
+                (New-ClrConstant $Name ([string])),
+                (New-StaticCall $combinePath @($Root, (New-ClrConstant $Leaf ([string])))))
+        }
+        $initializeEnvironment = New-ClrBlock @($privateFiles, $privateCache) @(
+            (New-ClrAssign $privateFiles (New-StaticCall (Get-ExactMethod ([IO.Path]) 'TrimEndingDirectorySeparator' @([string])) @(
+                (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory'))))),
+            (New-ClrAssign $privateCache $getCacheDirectory),
+            (& $setPrivateDirectory 'HOME' $privateFiles 'home'),
+            (& $setPrivateDirectory 'XDG_CONFIG_HOME' $privateFiles 'config'),
+            (& $setPrivateDirectory 'XDG_DATA_HOME' $privateFiles 'data'),
+            (& $setPrivateDirectory 'CODEX_HOME' $privateFiles 'codex'),
+            (& $setPrivateDirectory 'TMPDIR' $privateCache 'tmp'),
+            (& $setPrivateDirectory 'XDG_CACHE_HOME' $privateCache 'xdg'))
         [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
             ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @() @(
                 # Set this before the separate Run method can JIT/load SMA.
@@ -3007,7 +3034,7 @@ function New-ManagedHostAssemblyBytes {
                 (New-StaticCall $setEnvironment @(
                     (New-ClrConstant 'POWERSHELL_TELEMETRY_OPTOUT' ([string])),
                     (New-ClrConstant '1' ([string])))),
-                $initializeHome,
+                $initializeEnvironment,
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark 'PEERS REGISTERED 2'),
                 (New-StaticCall $run @($nativeActivity)))), $catch)))

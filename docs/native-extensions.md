@@ -114,11 +114,14 @@ $LASTEXITCODE
 ```
 
 For the live check, use an existing checkout and authentication staged by
-the operator in the app's private Codex home. The trailing `-` tells Codex
-to read the prompt from stdin. The launcher sends the text and closes stdin.
+the operator in the app's private Codex home. Unless the process already
+supplies these variables, the host sets `HOME`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, and `CODEX_HOME` under the app's persistent files folder,
+and `TMPDIR` and `XDG_CACHE_HOME` under the app's cache folder. The
+trailing `-` tells Codex to read the prompt from stdin. The launcher sends
+the text and closes stdin.
 
 ```powershell
-$env:CODEX_HOME = [IO.Path]::Combine([AppContext]::BaseDirectory, '.codex')
 Invoke-PwshNative codex -ArgumentList @('exec', '--ephemeral', '--json', '--sandbox', 'read-only', '-C', $Checkout, '-') `
     -InputText 'Reply with PWSH_CODEX_STDIO_OK. Do not call tools.' -Stderr Information
 $LASTEXITCODE
