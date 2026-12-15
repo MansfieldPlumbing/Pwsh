@@ -166,6 +166,10 @@ Register-WindowDrawHandler {
         $action = $selected -and ($tabs.CanClose() -or $tab.Busy())
         $labelWidth = $tabs.Width - 0.42*$b
         if ($action) { $labelWidth -= $b }
+        if ($tab.Attention) {
+            $labelWidth -= 0.32*$b
+            Add-CanvasCircle $Canvas ($end-0.26*$b) ($top+0.44*$bar) (0.085*$b) -Color $accent
+        }
         $title = $tab.Caption
         if ($tab.Busy() -and !$selected) { $title = "• $title" }
         $fontSize = [float](0.29*$b)
@@ -181,6 +185,12 @@ Register-WindowDrawHandler {
     }
     $right = $inset.Left + $tabs.Start + $tabs.Visible*$tabs.Width
     if ($tabs.Start) {
+        if ($tabs.HasAttention(0,$tabs.First)) {
+            Add-CanvasCircle $Canvas ($inset.Left+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+        }
+        if ($tabs.HasAttention(($tabs.First+$tabs.Visible),$tabs.Items.Count)) {
+            Add-CanvasCircle $Canvas ($right+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+        }
         Add-CanvasText $Canvas '‹' -X ($inset.Left+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
         Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
     }
@@ -369,7 +379,7 @@ Register-InputHandler -Handle {
                 Stop-LooperTimer
                 $g.LastTapTicks = 0L
                 if ($target -eq $tabs.Settings) { Switch-ConsoleTab 4; return $true }
-                $tabs.Active = $target
+                $tabs.Select($target)
                 $global:ConsoleAtWall = $false
                 Request-WindowDraw
             }

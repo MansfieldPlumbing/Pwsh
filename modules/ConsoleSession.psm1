@@ -3,6 +3,7 @@ using module ./Console.psm1
 class WorkspaceTab {
     [int] $Id
     [string] $Caption
+    [bool] $Attention
     [bool] Busy() { return $false }
     [void] Close() {}
 }
@@ -65,7 +66,20 @@ class TabStrip {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
         $Tab.Id = $this.NextId++
         $this.Items.Add($Tab)
+        $this.Select($Tab)
+    }
+
+    [void] Select([WorkspaceTab] $Tab) {
+        if (!$this.Items.Contains($Tab)) { throw 'Tab is not open.' }
         $this.Active = $Tab
+        $Tab.Attention = $false
+    }
+
+    [bool] HasAttention([int] $From, [int] $Until) {
+        for ($i=$From; $i -lt $Until; $i++) {
+            if ($this.Items[$i].Attention) { return $true }
+        }
+        return $false
     }
 
     [void] Arrange([float] $Available, [float] $Height) {
@@ -91,7 +105,7 @@ class TabStrip {
 
     [void] Cycle([int] $Step) {
         $count = $this.Items.Count
-        $this.Active = $this.Items[($this.Items.IndexOf($this.Active) + $Step % $count + $count) % $count]
+        $this.Select($this.Items[($this.Items.IndexOf($this.Active) + $Step % $count + $count) % $count])
     }
 
     [bool] CanClose() { return $this.Items.Count -gt 1 }
@@ -101,7 +115,7 @@ class TabStrip {
         $index = $this.Items.IndexOf($this.Active)
         $this.Active.Close()
         $this.Items.RemoveAt($index)
-        $this.Active = $this.Items[[Math]::Max(0, $index - 1)]
+        $this.Select($this.Items[[Math]::Max(0, $index - 1)])
         return $true
     }
 
@@ -111,7 +125,7 @@ class ConsoleTabs : TabStrip {
     [SettingsTab] $Settings = [SettingsTab]::new()
 
     [void] OpenSettings() {
-        if ($this.Items.Contains($this.Settings)) { $this.Active = $this.Settings }
+        if ($this.Items.Contains($this.Settings)) { $this.Select($this.Settings) }
         else { $this.Add($this.Settings) }
     }
 
@@ -125,6 +139,7 @@ class ConsoleTabs : TabStrip {
         foreach ($tab in $this.Items) {
             if ($tab -isnot [ConsoleTab] -or -not $tab.Busy()) { continue }
             if (Receive-ConsoleSubmission $tab.Session $tab.Model) {
+                $tab.Attention = $tab -ne $this.Active
                 $tab.Model.SetPrompt('PS> ')
                 if ($tab.ProfileMarker) {
                     [IO.File]::Delete($tab.ProfileMarker)

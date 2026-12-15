@@ -20,10 +20,12 @@ try {
     Start-ConsoleSubmission $b.Session -Text '$n=88' -Width 80
     if ($tabs.Close()) { throw 'Closed a busy tab' }
     Wait-ConsoleTabs
+    if (!$a.Attention -or $b.Attention) { throw 'Only background completion should notify' }
     if ($a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 41 -or
         $b.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 88 -or
         $b.Session.Runspace.SessionStateProxy.GetVariable('PROFILE') -ne 'profile-path') { throw 'Worker state leaked' }
     $tabs.Cycle(1)
+    if ($a.Attention) { throw 'Keyboard focus did not acknowledge completion' }
     if ($tabs.Active -ne $a -or $a.Model.Submit() -cne 'draft' -or $b.Model.GetEditorText()) { throw 'Draft lost' }
     'PASS concurrent workers, wraparound, profile path and draft'
     $a.Model.EditorInsert('Test-FirstT')
@@ -34,6 +36,8 @@ try {
     $tabs.Cycle(-1)
     Add-ConsoleTab $tabs
     $tabs.Arrange(1080,135)
+    $a.Attention = $true
+    if (!$tabs.HasAttention(0,$tabs.First) -or $tabs.HasAttention($tabs.First,3)) { throw 'Overflow attention' }
     if ($tabs.First -ne 1 -or $tabs.Visible -ne 2 -or $tabs.Hit(135) -ne $b -or
         $tabs.Hit(810) -or $tabs.Hit(134) -or $tabs.Hit(809) -ne $tabs.Active) { throw 'Touch bounds' }
     $tabs.Arrange(2412,135)
@@ -46,9 +50,11 @@ try {
     $tabs.OpenSettings()
     $tabs.OpenSettings()
     Wait-ConsoleTabs
+    if (!$a.Attention) { throw 'Settings hid a background completion' }
     if ($tabs.Items.Count -ne 2 -or $tabs.Active -ne $tabs.Settings -or
         $a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 42) { throw 'Background submission lost' }
-    $tabs.Cycle(-1)
+    $tabs.Select($a)
+    if ($a.Attention) { throw 'Direct selection did not acknowledge completion' }
     if ($tabs.Close()) { throw 'Closed last console behind settings' }
     $tabs.OpenSettings()
     if (!$tabs.Close() -or $tabs.Active -ne $a) { throw 'Settings close lost focus' }

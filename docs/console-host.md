@@ -159,6 +159,11 @@ zoom. Tap the gear or press Ctrl+, for Settings. This graphical tab has
 no terminal model or worker. Running commands continue in their own tabs.
 The last console stays open even with Settings visible.
 
+A blue dot marks an inactive tab when its command ends, including
+cancellation or failure. For hidden tabs the corresponding overflow
+arrow shows the dot. Focusing the tab clears it. This signal lasts
+within the activity and requests no Android permissions.
+
 Text size adjusts the shared console scale. Tap the percentage to restore
 100%. Pinch zoom remains temporary. Syntax highlighting affects the prompt
 and newly submitted commands. Scroll boundary audio and touch vibration
