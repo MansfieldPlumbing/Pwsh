@@ -46,6 +46,9 @@ param(
     # files directory. Without it the manifest is the release one, unchanged.
     [switch] $Debuggable,
 
+    # Install alongside an existing Pwsh without touching its profile or state.
+    [switch] $SideBySide,
+
     # What the host starts (docs/console-host.md).
     # Profile:     Profile.ps1 from the app's files directory (gate 2d).
     # ConsoleHost: the shipped console (scripts/console/Start-Console.ps1),
@@ -116,6 +119,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         { $_ -in 'h', 'help' }                  { $Help = $true }
         { $_ -in 'c', 'console', 'headless' }   { $Headless = $true }
         'interactive'                           { $Interactive = $true }
+        'sidebyside'                            { $SideBySide = $true }
         'deletepackages'                        { $DeletePackages = $true }
         'whatif'                                { $WhatIfPreference = $true }
         'step'                                  { $Step = & $value }
@@ -1132,9 +1136,9 @@ $script:BuildContext = [ordered]@{
 }
 
 # Application identity.
-$script:PackageName = 'dev.mansfieldplumbing.pwsh'
+$script:PackageName = if ($SideBySide) { 'dev.mansfieldplumbing.pwsh.preview' } else { 'dev.mansfieldplumbing.pwsh' }
 $script:ActivityClassName = 'MainActivity'
-$script:ApplicationLabel = 'Pwsh'
+$script:ApplicationLabel = if ($SideBySide) { 'Pwsh Preview' } else { 'Pwsh' }
 $script:ResourceChunkConstants = $null
 
 # The managed host assembly and its namespace share the package's name.

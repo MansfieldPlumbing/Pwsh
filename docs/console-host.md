@@ -139,3 +139,21 @@ install:
 - a shipped parser such as `ConvertFrom-KeyValue` resolves from `PATH`;
 - no frames are presented while idle;
 - the process is alive afterwards with no crash for it.
+
+## Touch tabs in the Android preview
+
+Build with `-Startup ConsoleHost -SideBySide` to install **Pwsh Preview**
+with separate app storage. Tap **+** for a clean PowerShell worker. Only
+the startup tab runs the profile automatically. Later tabs expose the same
+`$PROFILE` path. Variables, drafts, completion, history and output are local
+to each worker and editor. Files and process state are shared.
+
+Tap a tab to focus it, or tap its active title to toggle the keyboard.
+Use the chevrons when the strip overflows. The square stops a running
+command. The cross closes an idle tab and focuses its previous neighbor.
+One tab stays open. Hardware keys include Ctrl+Shift+T, Ctrl+Shift+W,
+Ctrl+Tab and Ctrl+Shift+Tab. Tabs last for the current activity.
+
+The strip uses Canvas coordinates and system text independent of terminal
+zoom. Its layout and hit testing accept workspace tabs. The Android
+content area currently hosts only console views.

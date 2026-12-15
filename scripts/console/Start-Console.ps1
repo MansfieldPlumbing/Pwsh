@@ -14,13 +14,9 @@ Import-Module ([IO.Path]::Combine($PSScriptRoot, 'AndroidCanvas.psm1'))
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'Console.psm1'))
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'ConsoleSession.psm1'))
 Initialize-AndroidCanvas -NativeActivity $NativeActivityHandle
-# The icon font is optional until it is a pinned, shipped input.
-$global:IconFont = $null
-$fontPath = [IO.Path]::Combine($PSScriptRoot, 'FluentSystemIcons-Regular.ttf')
-if ([IO.File]::Exists($fontPath)) { $global:IconFont = Get-AndroidTypeface $fontPath }
-$global:IconGear = [char]::ConvertFromUtf32(0xF6AA)   # ic_fluent_settings_24_regular
-# The model exists before the first draw, so startup and the profile can write to it.
-$global:ConsoleModel = New-ConsoleModel 80 24
+$global:TabFont = Get-AndroidSystemTypeface SANS_SERIF
+$global:ConsoleTabs = New-ConsoleTabs
+$nativeError = $null
 $nativeModule = [IO.Path]::Combine($PSScriptRoot, 'ConsoleNative.psm1')
 $sessionOptions = @{}
 if ([IO.File]::Exists($nativeModule)) {
@@ -28,10 +24,31 @@ if ([IO.File]::Exists($nativeModule)) {
         $sessionOptions.NativeBindings = Get-AndroidProcessBindings
         $sessionOptions.NativeModulePath = $nativeModule
     }
-    catch { $global:ConsoleModel.Write('Error', "Native processes unavailable: $($_.Exception.Message)`n") }
+    catch { $nativeError = $_.Exception.Message; $sessionOptions = @{} }
 }
-$global:ConsoleSession = New-ConsoleSession @sessionOptions
-$global:ConsoleModel.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
+$global:ConsoleOptions = $sessionOptions
+function global:Open-ConsoleTab {
+    Add-ConsoleTab $global:ConsoleTabs $global:ConsoleOptions $global:PROFILE
+    $global:ConsoleTabs.Active.Model.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
+}
+Open-ConsoleTab
+if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
+function global:Switch-ConsoleTab([int] $Action) {
+    Stop-LooperTimer
+    $global:G.Mode = 'done'
+    $global:G.LastTapTicks = 0L
+    try {
+        switch ($Action) {
+            0 { Open-ConsoleTab }
+            2 { [void]$global:ConsoleTabs.Close() }
+            3 { Stop-ConsoleSubmission $global:ConsoleTabs.Active.Session }
+            default { $global:ConsoleTabs.Cycle($Action) }
+        }
+    }
+    catch { $global:ConsoleTabs.Active.Model.Write('Error', "$($_.Exception.Message)`n") }
+    $global:ConsoleAtWall = $false
+    Request-WindowDraw
+}
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
 }
@@ -41,12 +58,15 @@ Register-WindowDrawHandler {
     $size = Get-CanvasSize $Canvas
     $inset = Get-SystemBarInsets
     $areaW = $size.Width - $inset.Left - $inset.Right; $areaH = $size.Height - $inset.Top - $inset.Bottom
+    $bar = [float][Math]::Min($areaH / 5, [Math]::Min($size.Width,$size.Height) / 8)
+    $gridTop = $inset.Top + $bar
+    $areaH -= $bar
     if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30) }
     $textSize = [float]$global:ConsoleTextSize
     $cell = Get-TextCell $textSize
     # The grid always fits the visible area: whole cells only, nothing off the surface, no scroll bars.
     $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
-    $m = $global:ConsoleModel
+    $m = $global:ConsoleTabs.Active.Model
     if ($m.GetCols() -ne $cols -or $m.GetRows() -ne $rows) { $m.Resize($cols, $rows) }   # reflow
     $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText()))   # the prompt line, highlighted by SMA's tokens
     $frame = New-ConsoleFrame $m
@@ -54,7 +74,7 @@ Register-WindowDrawHandler {
     $cw = [float]$cell.Width; $ch = [float]$cell.Height
     Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor 0x0c0c0c)
     foreach ($op in (Compare-ConsoleFrame -Previous $null -Next $frame -Columns $m.GetCols() -Rows $m.GetRows())) {
-        $x = [float]($inset.Left + $op.Col * $cw); $y = [float]($inset.Top + $op.Row * $ch)
+        $x = [float]($inset.Left + $op.Col * $cw); $y = [float]($gridTop + $op.Row * $ch)
         if ($op.Kind -eq 'fill') {
             Add-CanvasRect $Canvas $x $y ([float]($x + $op.Count * $cw)) ([float]($y + $ch)) -Color (ConvertTo-CanvasColor $op.Bg)
         }
@@ -62,23 +82,55 @@ Register-WindowDrawHandler {
             Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
         }
     }
-    # The settings gear, top right of the visible area.
-    $gear = [float]([Math]::Max(1.3 * $ch, 48))
-    $global:ConsoleGear = @{ Left = $inset.Left + $areaW - 1.4 * $gear; Top = $inset.Top; Size = $gear }
-    $global:ConsoleCancelBounds = $null
-    if ($global:ConsoleSession.Invocation) {
-        $width = 7 * $cw
-        $left = [float]([Math]::Max($inset.Left, $inset.Left + $areaW - $width))
-        $bottom = [float]($inset.Top + $gear)
-        $global:ConsoleCancelBounds = @{ Left = $left; Right = $inset.Left + $areaW; Top = $inset.Top; Bottom = $bottom }
-        Add-CanvasRect $Canvas $left $inset.Top ([float]($inset.Left + $areaW)) $bottom -Color (ConvertTo-CanvasColor 0x333333)
-        Add-CanvasText $Canvas 'Cancel' -X $left -Y ([float]($inset.Top + $ch)) -Size $textSize -Color (ConvertTo-CanvasColor 0xcccccc)
+    $tabs = $global:ConsoleTabs
+    $tabs.Arrange($areaW, $bar)
+    $b = $tabs.Button
+    $top = $inset.Top + 0.12*$bar
+    $base = $top + 0.55*$bar
+    $fg = ConvertTo-CanvasColor 0xf5f5f5
+    $muted = ConvertTo-CanvasColor 0xbdbdbd
+    $accent = ConvertTo-CanvasColor 0x60cdff
+    $global:ConsoleBar = @{ Top = $inset.Top; Tab = $tabs.Active; Busy = $tabs.Active.Busy() }
+    Add-CanvasRect $Canvas $inset.Left $inset.Top ($inset.Left + $areaW) $gridTop -Color (ConvertTo-CanvasColor 0x202020)
+    for ($i = 0; $i -lt $tabs.Visible; $i++) {
+        $tab = $tabs.Items[$tabs.First+$i]
+        $selected = $tab -eq $tabs.Active
+        $x = $inset.Left + $tabs.Start + $i*$tabs.Width
+        $end = $x + $tabs.Width
+        $bg = if ($selected) { ConvertTo-CanvasColor 0x303030 } else { ConvertTo-CanvasColor 0x191919 }
+        $color = if ($selected) { $fg } else { $muted }
+        $bottom = if ($selected) { $gridTop } else { $gridTop-0.05*$bar }
+        Add-CanvasRoundRect $Canvas ($x+5) $top ($end-5) $bottom (0.15*$b) -Color $bg
+        Add-CanvasRect $Canvas ($x+5) ($bottom-0.2*$bar) ($end-5) $bottom -Color $bg
+        if ($selected) {
+            Add-CanvasRoundRect $Canvas ($x+0.24*$b) ($bottom-0.05*$b) ($end-0.24*$b) $bottom (0.025*$b) -Color $accent
+        }
+        $action = $selected -and ($tabs.Items.Count -gt 1 -or $tab.Busy())
+        $labelWidth = $tabs.Width - 0.42*$b
+        if ($action) { $labelWidth -= $b }
+        $title = $tab.Caption
+        if ($tab.Busy() -and !$selected) { $title = "• $title" }
+        $fontSize = [float](0.29*$b)
+        $advance = Measure-CanvasText $title -Size $fontSize -Typeface $global:TabFont
+        if ($advance -gt $labelWidth) { $fontSize *= $labelWidth / $advance }
+        Add-CanvasText $Canvas $title -X ($x+0.21*$b) -Y $base -Size $fontSize -Color $color -Typeface $global:TabFont
+        if ($action) {
+            if ($tab.Busy()) {
+                Add-CanvasRoundRect $Canvas ($end-0.62*$b) ($top+0.32*$bar) ($end-0.38*$b) ($top+0.56*$bar) (0.04*$b) -Color $accent
+            }
+            else { Add-CanvasText $Canvas '×' -X ($end-0.63*$b) -Y ($base+0.04*$b) -Size (0.44*$b) -Color $fg -Typeface $global:TabFont }
+        }
     }
-    elseif ($null -ne $global:IconFont) { Add-CanvasText $Canvas $global:IconGear -X ([float]$global:ConsoleGear.Left) -Y ([float]($inset.Top + 1.05 * $gear)) -Size $gear -Color (ConvertTo-CanvasColor 0xcccccc) -Typeface $global:IconFont }
+    $right = $inset.Left + $tabs.Start + $tabs.Visible*$tabs.Width
+    if ($tabs.Start) {
+        Add-CanvasText $Canvas '‹' -X ($inset.Left+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+        Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+    }
+    Add-CanvasText $Canvas '+' -X ($right+$tabs.Start+0.36*$b) -Y ($base+0.04*$b) -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
     # The progress row: the first row whose first cell has palette background 11.
     $progressRow = -1
     for ($r = 0; $r -lt $m.GetRows(); $r++) { $w2 = $frame[($r * $m.GetCols()) * 3 + 2]; if ((($w2 -shr 24) -band 3) -eq 1 -and ($w2 -band 0xff) -eq 11) { $progressRow = $r; break } }
-    $global:ConsoleLayout = @{ Left = $inset.Left; Top = $inset.Top; CellW = $cw; CellH = $ch }
+    $global:ConsoleLayout = @{ Left = $inset.Left; Top = $gridTop; CellW = $cw; CellH = $ch }
     $global:ConsoleSurfaceWidth = $size.Width
     $global:ConsoleZoom = @{ AreaW = $areaW; AreaH = $areaH; WidthPerPx = $cw / $textSize; HeightPerPx = $ch / $textSize }
     if ($null -eq $global:ConsoleGestureInsets) { $global:ConsoleGestureInsets = Get-SystemBarInsets -Gestures }
@@ -119,30 +171,23 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
     @([int][Math]::Floor(($Y - $l.Top) / $l.CellH), [int][Math]::Floor(($X - $l.Left) / $l.CellW))
 }
 Register-LooperTimer -Name Command -OnElapsed {
-    if (-not $global:ConsoleSession.Invocation) { return }
-    if (Receive-ConsoleSubmission $global:ConsoleSession $global:ConsoleModel) {
-        $global:ConsoleModel.SetPrompt('PS> ')
-        if ($global:ConsoleProfileMarker) {
-            $profileMarker = $global:ConsoleProfileMarker
-            $global:ConsoleProfileMarker = $null
-            [IO.File]::Delete($profileMarker)
-        }
-    }
-    else { Start-LooperTimer -Name Command -Milliseconds 40 }
-    if (-not $global:ConsoleSession.Closing) { Request-WindowDraw }
+    if ($global:ConsoleTabs.Drain()) { Start-LooperTimer -Name Command -Milliseconds 40 }
+    Request-WindowDraw
 }
 Register-ActivityDestroyHandler {
-    Close-ConsoleSession $global:ConsoleSession
+    Remove-AndroidTypeface $global:TabFont
+    $global:TabFont = [IntPtr]::Zero
+    foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
 }
 
 function global:Invoke-ConsoleCommand {
-    if ($global:ConsoleSession.Invocation) { return }
-    $m = $global:ConsoleModel
+    if ($global:ConsoleTabs.Active.Session.Invocation) { return }
+    $m = $global:ConsoleTabs.Active.Model
     $cmd = $m.Submit()
     $m.Write('Output', "PS> $(Format-ConsoleHighlight $cmd)`n")
     if ($cmd.Trim().Length -gt 0) {
         try {
-            Start-ConsoleSubmission $global:ConsoleSession -Text $cmd -Width $m.GetCols()
+            Start-ConsoleSubmission $global:ConsoleTabs.Active.Session -Text $cmd -Width $m.GetCols()
             $m.SetPrompt('Running> ')
             Start-LooperTimer -Name Command -Milliseconds 40
         }
@@ -168,7 +213,7 @@ Register-LooperTimer -OnElapsed {
         'pending' {
             $g.Mode = 'done'; Invoke-HapticFeedback
             $text = Get-AndroidClipboard
-            if ($text.Length -gt 0) { $global:ConsoleModel.EditorInsert($text) }
+            if ($text.Length -gt 0) { $global:ConsoleTabs.Active.Model.EditorInsert($text) }
             Write-AndroidLog ("CONSOLE PASTED {0} chars" -f $text.Length); Request-WindowDraw
         }
         'pending2' { $g.Mode = 'done'; Invoke-HapticFeedback; Invoke-ConsoleCommand; Request-WindowDraw }
@@ -178,21 +223,27 @@ Register-LooperTimer -OnElapsed {
 $global:G.LastTapTicks = 0L; $global:G.LastTapX = 0.0; $global:G.LastTapY = 0.0; $global:G.TpAcc = 0.0
 Register-InputHandler -Handle {
     param($Event)
-    $g = $global:G; $l = $global:ConsoleLayout; $m = $global:ConsoleModel
+    $g = $global:G; $l = $global:ConsoleLayout; $m = $global:ConsoleTabs.Active.Model
     # --- keys (hardware keyboard, or the soft keyboard's key events) ---
     if ($Event.Type -eq 'key') {
         if ($global:ConsoleKeyLog) { Write-AndroidLog ("KEY action {0} code {1} unicode {2} meta {3}" -f $Event.Action, $Event.KeyCode, $Event.Unicode, $Event.MetaState) }
         if ($Event.KeyCode -in 3, 4, 24, 25, 26, 164) { return $false }   # home, back, volume, power, mute stay with Android
         if ($Event.Action -ne 0) { return $true }                          # consume the up of keys we handle
-        if ($global:ConsoleSession.Invocation -and ($Event.KeyCode -eq 111 -or
+        if ($Event.MetaState -band 0x1000) {
+            $shift = $Event.MetaState -band 1
+            if ($Event.KeyCode -eq 61) { Switch-ConsoleTab (1 - 2*$shift); return $true }
+            if ($shift -and $Event.KeyCode -eq 48) { Switch-ConsoleTab 0; return $true }
+            if ($shift -and $Event.KeyCode -eq 51) { Switch-ConsoleTab 2; return $true }
+        }
+        if ($global:ConsoleTabs.Active.Session.Invocation -and ($Event.KeyCode -eq 111 -or
             ($Event.KeyCode -eq 31 -and ($Event.MetaState -band 0x1000)))) {
-            Stop-ConsoleSubmission $global:ConsoleSession
+            Stop-ConsoleSubmission $global:ConsoleTabs.Active.Session
             return $true
         }
         switch ($Event.KeyCode) {
             { $_ -in 66, 160 } { Invoke-ConsoleCommand }                   # ENTER, NUMPAD_ENTER
             61 {
-                [void](Invoke-ConsoleSessionCompletion $global:ConsoleSession $m -Reverse:(($Event.MetaState -band 1) -ne 0))
+                [void](Invoke-ConsoleSessionCompletion $global:ConsoleTabs.Active.Session $m -Reverse:(($Event.MetaState -band 1) -ne 0))
             }
             67 { $m.EditorBackspace() }                                      # DEL
             112 { $m.EditorDelete() }                                        # FORWARD_DEL
@@ -208,12 +259,32 @@ Register-InputHandler -Handle {
         return $true
     }
     if ($null -eq $l) { return $true }
-    $cancel = $global:ConsoleCancelBounds
-    if ($Event.Action -eq 0 -and $null -ne $cancel -and
-        $Event.X -ge $cancel.Left -and $Event.X -lt $cancel.Right -and
-        $Event.Y -ge $cancel.Top -and $Event.Y -lt $cancel.Bottom) {
-        Stop-ConsoleSubmission $global:ConsoleSession
+    $bar = $global:ConsoleBar
+    if ($Event.Action -eq 0 -and $Event.Y -ge $bar.Top -and $Event.Y -lt $l.Top) {
         $g.Mode = 'done'
+        if ($bar.Tab -ne $global:ConsoleTabs.Active) { return $true }
+        $tabs = $global:ConsoleTabs
+        $x = $Event.X - $l.Left
+        $right = $tabs.Start + $tabs.Visible*$tabs.Width
+        $target = $tabs.Hit($x)
+        if ($target) {
+            if ($target -ne $tabs.Active) {
+                Stop-LooperTimer
+                $g.LastTapTicks = 0L
+                $tabs.Active = $target
+                $global:ConsoleAtWall = $false
+                Request-WindowDraw
+            }
+            elseif ($x -ge $tabs.Start + ($tabs.Items.IndexOf($target)-$tabs.First+1)*$tabs.Width - $tabs.Button -and
+                    ($tabs.Items.Count -gt 1 -or $bar.Busy)) {
+                if ($bar.Busy) { if ($target.Busy()) { Switch-ConsoleTab 3 } }
+                else { Switch-ConsoleTab 2 }
+            }
+            else { Switch-ConsoleKeyboard }
+        }
+        elseif ($x -lt $tabs.Start) { Switch-ConsoleTab -1 }
+        elseif ($x -lt $right+$tabs.Start) { Switch-ConsoleTab 1 }
+        elseif ($x -lt $right+$tabs.Start+$tabs.Button) { Switch-ConsoleTab 0 }
         return $true
     }
     # --- mouse (AINPUT_SOURCE_MOUSE 0x2002): drag selects, right click pastes, wheel scrolls ---
@@ -355,24 +426,24 @@ foreach ($f in [IO.Directory]::GetFiles($files)) {
     if ([string]::Equals([IO.Path]::GetFileName($f), 'Profile.ps1', [StringComparison]::OrdinalIgnoreCase)) { $global:PROFILE = $f; break }
 }
 $marker = [IO.Path]::Combine($files, '.profile-running')
-$global:ConsoleSession.Runspace.SessionStateProxy.SetVariable('PROFILE', $global:PROFILE)
-$global:ConsoleProfileMarker = $null
+$global:ConsoleTabs.Active.Session.Runspace.SessionStateProxy.SetVariable('PROFILE', $global:PROFILE)
+$global:ConsoleTabs.Active.ProfileMarker = $null
 if ([IO.File]::Exists($marker)) {
     [IO.File]::Delete($marker)
-    $global:ConsoleModel.Write('Warning', "The previous start ended while $([IO.Path]::GetFileName($global:PROFILE)) was running, so this start skipped it. Fix it, then run: . `$PROFILE`n")
+    $global:ConsoleTabs.Active.Model.Write('Warning', "The previous start ended while $([IO.Path]::GetFileName($global:PROFILE)) was running, so this start skipped it. Fix it, then run: . `$PROFILE`n")
     Write-AndroidLog 'CONSOLE profile skipped after an unfinished start'
 }
 elseif ([IO.File]::Exists($global:PROFILE)) {
     [IO.File]::WriteAllText($marker, '')
     try {
-        Start-ConsoleSubmission $global:ConsoleSession -ProfilePath $global:PROFILE -Width $global:ConsoleModel.GetCols()
-        $global:ConsoleProfileMarker = $marker
-        $global:ConsoleModel.SetPrompt('Running profile> ')
+        Start-ConsoleSubmission $global:ConsoleTabs.Active.Session -ProfilePath $global:PROFILE -Width $global:ConsoleTabs.Active.Model.GetCols()
+        $global:ConsoleTabs.Active.ProfileMarker = $marker
+        $global:ConsoleTabs.Active.Model.SetPrompt('Running profile> ')
         Start-LooperTimer -Name Command -Milliseconds 40
     }
     catch {
         [IO.File]::Delete($marker)
-        $global:ConsoleModel.Write('Error', "$($_.InvocationInfo.PositionMessage)`n$($_.Exception.Message)`n")
+        $global:ConsoleTabs.Active.Model.Write('Error', "$($_.InvocationInfo.PositionMessage)`n$($_.Exception.Message)`n")
         Write-AndroidLog "CONSOLE profile failed: $($_.Exception.GetType().FullName)"
     }
 }

@@ -386,6 +386,7 @@ class ConsoleEntry {
 }
 
 class ConsoleModel {
+    hidden [hashtable] $Completion
     hidden [int] $Cols
     hidden [int] $Rows
     hidden [System.Collections.Generic.List[ConsoleEntry]] $Entries = [System.Collections.Generic.List[ConsoleEntry]]::new()
@@ -891,7 +892,6 @@ function Format-ConsoleHighlight {
     $sb.ToString()
 }
 
-$script:Completion = $null
 function Invoke-ConsoleCompletion {
     <#
         Tab completion on the model's editor through CommandCompletion.CompleteInput.
@@ -900,8 +900,8 @@ function Invoke-ConsoleCompletion {
     #>
     param([Parameter(Mandatory)][object] $Model, [switch] $Reverse, [powershell] $Pipeline)
     $text = $Model.GetEditorText()
-    $state = $script:Completion
-    if ($null -eq $state -or $state.Applied -cne $text) {
+    $state = $Model.Completion
+    if ($null -eq $state -or $state.Applied -cne $text -or $state.Caret -ne $Model.GetCaret()) {
         # Caret: scalar index to UTF-16 offset.
         $caretScalar = $Model.GetCaret(); $utf16 = 0; $k = 0
         foreach ($rune in $text.EnumerateRunes()) { if ($k -ge $caretScalar) { break }; $utf16 += $rune.Utf16SequenceLength; $k++ }
@@ -911,7 +911,7 @@ function Invoke-ConsoleCompletion {
         else {
             [System.Management.Automation.CommandCompletion]::CompleteInput($text, $utf16, $null)
         }
-        if ($null -eq $result -or $result.CompletionMatches.Count -eq 0) { $script:Completion = $null; return 0 }
+        if ($null -eq $result -or $result.CompletionMatches.Count -eq 0) { $Model.Completion = $null; return 0 }
         $state = @{ Base = $text; Start = $result.ReplacementIndex; Length = $result.ReplacementLength; Matches = $result.CompletionMatches; Index = -1; Applied = $null }
     }
     $count = $state.Matches.Count
@@ -922,7 +922,7 @@ function Invoke-ConsoleCompletion {
     $caret = 0; $pos = 0
     foreach ($rune in $new.EnumerateRunes()) { if ($pos -ge $caretUtf16) { break }; $pos += $rune.Utf16SequenceLength; $caret++ }
     $Model.SetEditorText($new, $caret)
-    $state.Applied = $new; $script:Completion = $state
+    $state.Applied = $new; $state.Caret = $caret; $Model.Completion = $state
     $count
 }
 

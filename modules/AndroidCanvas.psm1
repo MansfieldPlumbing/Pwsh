@@ -588,8 +588,14 @@ function Get-AndroidSystemTypeface {
     param([Parameter(Mandatory)][ValidateSet('DEFAULT', 'DEFAULT_BOLD', 'SANS_SERIF', 'SERIF', 'MONOSPACE')][string] $Name)
     $c = $script:K.TypefaceClass
     $local = $script:Jni.GetStaticObjectField.Invoke($script:JniEnv, $c, (Get-JavaField $c $Name 'Landroid/graphics/Typeface;' -Static))
-    $ref = $script:Jni.NewGlobalRef.Invoke($script:JniEnv, $local)
-    [IntPtr]$ref
+    try { [IntPtr]$script:Jni.NewGlobalRef.Invoke($script:JniEnv, $local) }
+    finally { Remove-JavaLocalRef $local }
+}
+
+function Remove-AndroidTypeface {
+    # Only for global references returned by the two typeface constructors.
+    param([Parameter(Mandatory)][IntPtr] $Typeface)
+    if ($Typeface -ne [IntPtr]::Zero) { $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv, $Typeface) }
 }
 
 function Get-AndroidTypeface {
@@ -1122,7 +1128,7 @@ function Register-InputHandler {
 Export-ModuleMember -Function New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, Open-AudioOutput, Write-AudioOutput,
-    Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Get-AndroidTypeface, Get-AndroidSystemTypeface,
+    Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
     Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,

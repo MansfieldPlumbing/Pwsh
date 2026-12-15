@@ -1,3 +1,107 @@
+using module ./Console.psm1
+
+class WorkspaceTab {
+    [int] $Id
+    [string] $Caption
+    [bool] Busy() { return $false }
+    [void] Close() {}
+}
+
+class ConsoleTab : WorkspaceTab {
+    [ConsoleModel] $Model
+    [hashtable] $Session
+    [string] $ProfileMarker
+    [bool] Busy() { return $null -ne $this.Session.Invocation }
+    [void] Close() { Close-ConsoleSession $this.Session }
+}
+
+class TabStrip {
+    [Collections.Generic.List[WorkspaceTab]] $Items = [Collections.Generic.List[WorkspaceTab]]::new()
+    [WorkspaceTab] $Active
+    hidden [int] $NextId = 1
+    [int] $First
+    [int] $Visible
+    [float] $Width
+    [float] $Button
+    [float] $Start
+
+    [void] Add([WorkspaceTab] $Tab) {
+        if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
+        $Tab.Id = $this.NextId++
+        $this.Items.Add($Tab)
+        $this.Active = $Tab
+    }
+
+    [void] Arrange([float] $Available, [float] $Height) {
+        $this.Button = [Math]::Min($Height, $Available / 6.0)
+        $count = $this.Items.Count
+        $slots = [int][Math]::Floor(($Available - $this.Button) / (2.9 * $this.Button))
+        $this.Start = 0
+        if ($count -gt $slots) {
+            $this.Start = $this.Button
+            $slots = [Math]::Max(1, [int][Math]::Floor(($Available - 3*$this.Button) / (2.45*$this.Button)))
+        }
+        $this.Visible = [Math]::Min($slots, $count)
+        $index = $this.Items.IndexOf($this.Active)
+        $this.First = [Math]::Max(0, [Math]::Min($count-$this.Visible, [Math]::Clamp($this.First, $index-$this.Visible+1, $index)))
+        $this.Width = [Math]::Min(4.2*$this.Button, ($Available-$this.Button-2*$this.Start)/$this.Visible)
+    }
+
+    [WorkspaceTab] Hit([float] $X) {
+        $i = [int][Math]::Floor(($X-$this.Start)/$this.Width)
+        if ($i -lt 0 -or $i -ge $this.Visible) { return $null }
+        return $this.Items[$this.First+$i]
+    }
+
+    [void] Cycle([int] $Step) {
+        $count = $this.Items.Count
+        $this.Active = $this.Items[($this.Items.IndexOf($this.Active) + $Step % $count + $count) % $count]
+    }
+
+    [bool] Close() {
+        if ($this.Items.Count -le 1 -or $this.Active.Busy()) { return $false }
+        $index = $this.Items.IndexOf($this.Active)
+        $this.Active.Close()
+        $this.Items.RemoveAt($index)
+        $this.Active = $this.Items[[Math]::Max(0, $index - 1)]
+        return $true
+    }
+
+}
+
+class ConsoleTabs : TabStrip {
+    [bool] Drain() {
+        $pending = $false
+        foreach ($tab in $this.Items) {
+            if ($tab -isnot [ConsoleTab] -or -not $tab.Busy()) { continue }
+            if (Receive-ConsoleSubmission $tab.Session $tab.Model) {
+                $tab.Model.SetPrompt('PS> ')
+                if ($tab.ProfileMarker) {
+                    [IO.File]::Delete($tab.ProfileMarker)
+                    $tab.ProfileMarker = $null
+                }
+            }
+            else { $pending = $true }
+        }
+        return $pending
+    }
+}
+
+function New-ConsoleTabs { [ConsoleTabs]::new() }
+
+function Add-ConsoleTab {
+    param([ConsoleTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath)
+    $tab = [ConsoleTab]::new()
+    $tab.Model = New-ConsoleModel 80 24
+    $tab.Session = New-ConsoleSession @Options
+    try {
+        if ($ProfilePath) { $tab.Session.Runspace.SessionStateProxy.SetVariable('PROFILE', $ProfilePath) }
+        $Tabs.Add($tab)
+        $tab.Caption = "PowerShell $($tab.Id)"
+    }
+    catch { Close-ConsoleSession $tab.Session; throw }
+}
+
 # The UI owns the model. The worker owns PowerShell execution and writes to
 # PowerShell's synchronized output buffers. Only the UI drains them.
 function New-ConsoleSession {
@@ -139,5 +243,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function New-ConsoleTabs, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission
