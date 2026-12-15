@@ -21,6 +21,19 @@ if ($InitialWorkspace) {
     Write-AndroidLog "WORKSPACE adopted $($global:ConsoleTabs.GetType().Assembly.GetName().Name)"
 }
 else { $global:ConsoleTabs = New-ConsoleTabs -Directory ([AppContext]::BaseDirectory) }
+$global:GeometryType = $global:ConsoleTabs.GetType()
+$global:NativeDistance = $global:NativePinch = $null
+if ($InitialWorkspace -and [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq 'Arm64') {
+    $global:NativeDistance = Get-NativeExport 'libpwsh-geometry.so' 'DistanceSquared' ([double]) @([double],[double],[double],[double])
+    $global:NativePinch = Get-NativeExport 'libpwsh-geometry.so' 'PinchSize' ([double]) @([double],[double],[double])
+    foreach ($v in -2.5,0.0,1.0,13.25,1080.0) {
+        if ($global:NativeDistance.Invoke($v,2.0,3.5,-1.0) -ne $global:GeometryType::DistanceSquared($v,2.0,3.5,-1.0) -or
+            $global:NativePinch.Invoke(12.0,$v,3.0) -ne $global:GeometryType::PinchSize(12.0,$v,3.0)) {
+            throw 'PSC AArch64 workspace geometry mismatch'
+        }
+    }
+    Write-AndroidLog 'WORKSPACE PSC AArch64 geometry matched 10 managed results'
+}
 $nativeError = $null
 $nativeModule = [IO.Path]::Combine($PSScriptRoot, 'ConsoleNative.psm1')
 $sessionOptions = @{}
@@ -748,7 +761,9 @@ Register-InputHandler -Handle {
     if ($Event.Action -eq 7 -or $Event.Action -eq 8) { return $true }   # hover, scroll from other pointers
     # --- touch: two fingers ---
     if ($Event.Pointers -ge 2) {
-        $d = [Math]::Sqrt([Math]::Pow($Event.X2 - $Event.X, 2) + [Math]::Pow($Event.Y2 - $Event.Y, 2))
+        $squared = if ($global:NativeDistance) { $global:NativeDistance.Invoke($Event.X,$Event.Y,$Event.X2,$Event.Y2) }
+                   else { $global:GeometryType::DistanceSquared($Event.X,$Event.Y,$Event.X2,$Event.Y2) }
+        $d = [Math]::Sqrt($squared)
         if ($g.Mode -notin 'two', 'pinch', 'twodone') {
             Stop-LooperTimer; $g.Mode = 'two'
             $global:ConsolePinch = @{ Distance = [Math]::Max(1.0, $d); Size = [float]$global:ConsoleTextSize }
@@ -765,7 +780,8 @@ Register-InputHandler -Handle {
             $z = $global:ConsoleZoom
             $max = [Math]::Floor([Math]::Min($z.AreaW / $z.WidthPerPx, $z.AreaH / $z.HeightPerPx))
             # Squared ratio: one confident pinch spans normal text to a single cell.
-            $want = $global:ConsolePinch.Size * [Math]::Pow($d / $global:ConsolePinch.Distance, 2)
+            $want = if ($global:NativePinch) { $global:NativePinch.Invoke($global:ConsolePinch.Size,$d,$global:ConsolePinch.Distance) }
+                    else { $global:GeometryType::PinchSize($global:ConsolePinch.Size,$d,$global:ConsolePinch.Distance) }
             $size = [float][Math]::Min($max, [Math]::Max(6, $want))
             # One bump per arrival; the wall re-arms only after pulling back 10% from the limit.
             if (-not $global:ConsoleAtWall -and ($want -ge $max -or $want -le 6)) { Invoke-ConsoleWall; $global:ConsoleAtWall = $true }

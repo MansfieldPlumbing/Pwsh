@@ -2718,6 +2718,49 @@ function New-PscModuleImage {
     return [pscustomobject]@{ Bytes=$image.Bytes; Assembly=$image.Assembly; Script=[Text.Encoding]::UTF8.GetBytes($text) }
 }
 
+function New-PscGeometryLibrary {
+    param([string] $Compiler, [string] $Directory, [byte[]] $Workspace)
+    $api = & $Compiler -Mode Api -ErrorAction Stop
+    $doc = $api.OpenDocument($Compiler)
+    $scope = $doc.Query('Declaration','PscElfCodeLibrary','',2)[0].Target.Parent.Parent
+    $unit = $api.FacultyUnits | Where-Object Name -eq ElfEncoding
+    $elf = (New-PscDeclarationImage $Compiler $Directory 'PSC.ElfEncoding' $scope $unit.Declarations).Assembly
+    $export = $elf.GetType('PscElfExport',$true)
+    $writer = $elf.GetType('PscElfCodeLibrary',$true)
+    $reader = $elf.GetType('PscElfImageReader',$true)
+    $exports = [array]::CreateInstance($export,2)
+    $path = Join-Path $Directory ("geometry-" + [guid]::NewGuid().ToString('N') + '.dll')
+    try {
+        [IO.File]::WriteAllBytes($path,$Workspace)
+        $methods = & $Compiler -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ConsoleTabs `
+            -MethodNames DistanceSquared,PinchSize -ErrorAction Stop
+    }
+    finally { [IO.File]::Delete($path) }
+    # Independently specified A64 instruction words in execution order.
+    # Reject any unreviewed change to the two entry points or their ABI.
+    $expected = [ordered]@{
+        DistanceSquared = [uint32[]]@(0x1e603850,0x1e613871,0x1e700a12,0x1e710a33,0x1e732a54,0x1e604280,0xd65f03c0u)
+        PinchSize = [uint32[]]@(0x1e621830,0x1e700a11,0x1e710812,0x1e604240,0xd65f03c0u)
+    }
+    foreach ($name in $expected.Keys) {
+        $index = [array]::IndexOf([string[]]$expected.Keys,$name)
+        $ir = @($methods | Where-Object { $_.Source.Name -ceq $name })
+        if ($ir.Count -ne 1 -or $ir[0].Source.ParameterTypes.Length -ne (4-$index)) { throw "Invalid $name ABI" }
+        $code = $api.LowerA64Float64($ir[0])
+        $words = $expected[$name]
+        if ($code.Length -ne 4*$words.Length) { throw "Unexpected $name length" }
+        for ($i=0; $i -lt $words.Length; $i++) {
+            if ([BitConverter]::ToUInt32($code,4*$i) -ne $words[$i]) { throw "Unexpected $name instruction $i" }
+        }
+        $exports[$index] = $export::Create($name,$code)
+    }
+    $soname = 'libpwsh-geometry.so'
+    $bytes = $writer::Build(64,183,0,$soname,$exports,16384)
+    [void]$reader::Validate($bytes,64,183,0,$soname,$exports)
+    Write-Host "[PASS] PSC $soname AArch64, 12 instructions, 2 exports, $($bytes.Length) bytes."
+    return ,$bytes
+}
+
 function New-PscWorkspaceImages {
     param([string] $Compiler, [string] $Directory)
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
@@ -3168,6 +3211,10 @@ function Add-GeneratedAssemblyCandidates {
         $workspace = New-PscWorkspaceImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
         $workspaceType = $workspace.Type
+        if ($Architecture -eq 'arm64') {
+            $script:BuildContext.Geometry = New-PscGeometryLibrary (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+                ([IO.Path]::GetDirectoryName($script:ApkPath)) $workspace.Workspace
+        }
         $generated['Pwsh.Workspace.dll'] = $workspace.Workspace
         $generated['Pwsh.Terminal.dll'] = $workspace.Terminal
         $generated['PSC.AndroidInterop.dll'] = New-PscAndroidInteropImage `
@@ -7645,6 +7692,9 @@ function Invoke-AssembleStep {
     & $add 'classes2.dex' (Get-NativePayload -PackageId $runtimePack -EntryPath "runtimes/$($script:Target.Rid)/native/libSystem.Security.Cryptography.Native.Android.dex") $false 0
     & $add "lib/$abi/libpwsh-host.so" ([byte[]]$script:BuildContext.NativeHost.Bytes) $false 0
     & $add "lib/$abi/libassembly-store.so" ([byte[]]$script:BuildContext.StoreLibrary.Bytes) $false 0
+    if ($script:BuildContext.Contains('Geometry')) {
+        & $add "lib/$abi/libpwsh-geometry.so" ([byte[]]$script:BuildContext.Geometry) $false 0
+    }
     & $add "lib/$abi/libpsl-native.so" ([byte[]]$script:BuildContext.PslNative.Bytes) $false 0
     # The .NET runtime's native components, from the verified runtime pack.
     foreach ($name in 'libcoreclr.so', 'libclrjit.so', 'libSystem.Native.so', 'libSystem.Globalization.Native.so', 'libSystem.IO.Compression.Native.so', 'libSystem.Security.Cryptography.Native.Android.so') {

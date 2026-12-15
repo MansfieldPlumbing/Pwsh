@@ -20,21 +20,57 @@ packages three CoreLib-only assemblies in the mapped store.
 - PSC.AndroidInterop resolves the 229 JNI functions on the owning thread.
   AndroidCanvas retains the borrowed environment, delegates and callback roots.
 
-PSC emits IL. The installed CoreCLR JIT realizes it on ARM64. The UI still
+CoreCLR runs the three assemblies. ARM64 builds also pass the compiled
+ConsoleTabs.DistanceSquared and PinchSize methods through PSC's metadata-only
+CIL analysis and LowerA64Float64. PSC's ElfEncoding faculty writes and
+reads back libpwsh-geometry.so. The builder checks both signatures and all
+12 instruction words. No ILC or NativeAOT step is involved.
+
+The two native functions take and return doubles. They use registers only,
+with no allocation, callbacks or managed references. The host compares ten
+native results against managed calls at startup. Two-finger zoom uses these
+exports on ARM64 with PSC and the same workspace methods elsewhere. The
+caller still handles sqrt, the minimum distance of one pixel, bounds and
+haptics. Trackpad pinch scale is a separate Android event.
+
+The UI still
 needs SMA for window and input callbacks, drawing and session dispatch.
 The sections below describe the original target design where it goes beyond
 this checkpoint.
 
-The tested compiler is MansfieldPlumbing/PSC 3df98d2. The original tab
+The tested compiler is MansfieldPlumbing/PSC b2ac11b. The original tab
 allocator uses postfix increment. Run `./tools/Test-PscUnary.ps1 -PscPath <path-to-PSC.ps1>`
 to compare the compiler against PowerShell for locals, members, indexed
 updates and nullable values, and verify deterministic emission.
 
 Run `./tools/Test-PscWorkspace.ps1 -PscPath <path-to-PSC.ps1>` in a fresh
 PowerShell 7.7 process. It exercises the packaged script boundaries, tab
-and PTY suites, terminal vectors and a synthetic JNI table. For a direct
+and PTY suites, terminal checks and a synthetic JNI table. It also compares
+two complete ELF builds and checks rejection of a wrong type, bad jump,
+unsupported operation, undefined value and register exhaustion. For a direct
 pixel check, place scripts/probes/graphics/Clipping.canvas.ps1 in the
 private Apps directory. A tap moves the ring inside the translated surface.
+
+### Device receipt, December 15
+
+The debug codextest update on the OnePlus 11 retained the previous data.
+This local test variant uses the existing test identity and signer, plus
+the pinned Codex and pwsh-stdio executables. Do not use its digest as the
+expected digest for a production or tools-free build.
+
+- APK v2 verified, 142931632 bytes, SHA-256
+  `43F35ECAC14005A1A376D3FF46B2CD74238CADAA2C876239BF852B1699354EAD`.
+- Packaged arm64-v8a geometry library, 33272 bytes, SHA-256
+  `8887937A44C6E8C0BDC50A6F39A50DAF122843085829A1958B1DF194F290EAC0`.
+- Cold launch logged workspace open at 11:00:07.033, CreateDefault2 at
+  11:00:07.101, workspace adoption at 11:00:08.623, ten matching native
+  results at 11:00:08.634 and the first 49 by 51 grid at 11:00:09.807.
+  This exercises both native calls. Physical two-finger input remains
+  a separate manual check.
+
+The next independence test is a cold launch directly into Settings.
+It should draw, accept input and persist a change before any UI runspace
+or PowerShell tab exists. The current launch still creates both.
 
 ## Names
 

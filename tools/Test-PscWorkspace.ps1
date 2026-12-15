@@ -11,7 +11,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($setup,[ref]$null,[ref
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscWorkspaceImages','New-PscModuleImage','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
+        $statement.Name -in 'New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -47,6 +47,48 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $stage.FullName 'Pwsh.Terminal.dll'),$image.Terminal)
     $path = Join-Path $stage.FullName 'Pwsh.Workspace.dll'
     [IO.File]::WriteAllBytes($path,$image.Workspace)
+    $geometry = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
+    $repeat = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
+    if (![Linq.Enumerable]::SequenceEqual[byte]($geometry,$repeat)) { throw 'Non-deterministic ARM64 library' }
+    # Mutate acquired IR, leaving the workspace and compiler untouched.
+    $api = & $PscPath -Mode Api
+    $leaf = & $PscPath -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ConsoleTabs -MethodNames PinchSize
+    function Assert-RejectedLeaf([string] $Reason) {
+        try { [void]$api.LowerA64Float64($leaf) }
+        catch {
+            if (!$_.Exception.GetBaseException().Message.Contains($Reason)) { throw }
+            return
+        }
+        throw "PSC admitted invalid IR ($Reason)"
+    }
+    [void]$api.LowerA64Float64($leaf)
+    $block = $leaf.Blocks[0]
+    $op = $block.Instructions | Where-Object Operation -eq div
+    $leaf.Source.ParameterTypes[0] = [int]
+    Assert-RejectedLeaf 'Only double'
+    $leaf.Source.ParameterTypes[0] = [double]
+    $block.Edges[0].Target++
+    Assert-RejectedLeaf 'unconditional jump'
+    $block.Edges[0].Target--
+    $op.Operation = 'rem'
+    Assert-RejectedLeaf 'Unsupported A64 operation'
+    $op.Operation = 'div'
+    $first = $op.Inputs[0]
+    $op.Inputs[0] = $op.Result
+    Assert-RejectedLeaf 'Use before definition'
+    $op.Inputs[0] = $first
+    $extra = foreach ($i in 1..14) {
+        $node = [Activator]::CreateInstance($op.GetType())
+        $node.Operation = 'mul'
+        $node.Opcode = [Reflection.Emit.OpCodes]::Mul
+        $node.Inputs = $op.Inputs
+        $node.Result = $leaf.Types.Count
+        $leaf.Types.Add([double])
+        $node
+    }
+    $block.Instructions = $block.Instructions[0..($block.Instructions.Length-2)] + $extra + $block.Instructions[-1]
+    Assert-RejectedLeaf 'register-resident'
+    'PASS AArch64 rejected wrong type, edge, operation, use before definition and register overflow'
     $script:StartupScriptAssets = $null
     $NativeExecutable = @('fixture')
     $assets = Get-StartupScriptAssets

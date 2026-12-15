@@ -3,6 +3,12 @@ $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/../modules/Console.psm1"
 Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
 $tabs = New-ConsoleTabs
+$geometry = $tabs.GetType()
+if ($geometry::DistanceSquared(1.5,-2.0,4.5,2.0) -ne 25.0 -or
+    $geometry::DistanceSquared(1.5,-2.0,1.5,-2.0) -ne 0.0 -or
+    $geometry::PinchSize(12,3,2) -ne 27.0 -or $geometry::PinchSize(12,1,2) -ne 3.0) {
+    throw 'Two-finger geometry changed'
+}
 function Wait-ConsoleTabs {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ((Receive-ConsoleTabs $tabs)) {

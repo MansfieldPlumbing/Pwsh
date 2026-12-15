@@ -127,6 +127,19 @@ class ConsoleTabs : TabStrip {
     [float] $BarHeight
     [float] $MenuWidth
 
+    # Pixel deltas can be fractional on scaled surfaces. Keep the two
+    # independent products separate so the caller decides when to take sqrt.
+    static [double] DistanceSquared([double] $x, [double] $y, [double] $otherX, [double] $otherY) {
+        [double] $dx = $otherX - $x
+        [double] $dy = $otherY - $y
+        return $dx * $dx + $dy * $dy
+    }
+
+    static [double] PinchSize([double] $size, [double] $distance, [double] $initial) {
+        [double] $ratio = $distance / $initial
+        return $size * ($ratio * $ratio)
+    }
+
     static [ConsoleTabs] Open([string] $Directory) {
         $workspace = [ConsoleTabs]::new()
         $workspace.Settings.Load([IO.Path]::Combine($Directory,'workspace.prefs'))
