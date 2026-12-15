@@ -2971,27 +2971,43 @@ function New-ManagedHostAssemblyBytes {
             ([Func[IntPtr,int]]) @($nativeActivity) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
                 $(if ($Startup -eq 'ConsoleHost') { @($appDirVar, $userDirVar, $markerVar) } else { @() })) @($try))
         # RunPowerShell returns the HResult of any exception, and the native
-        # host logs it. The handler first logs the exception's type and
-        # message (not ToString, which pulls in stack-trace machinery), inside
-        # its own try, so the HResult comes back even if that logging fails.
+        # host logs it. Report the underlying error inside its own try so the
+        # outer HResult comes back even if the diagnostic cannot be logged.
+        $cause = New-ClrCall $errorVar (Get-ExactMethod ([Exception]) 'GetBaseException' @())
         $describe = New-StaticCall (Get-ExactMethod ([string]) 'Concat' @([string], [string], [string], [string])) @(
             (New-ClrConstant 'GATE2B exception ' ([string])),
-            (New-ClrProperty (New-ClrCall $errorVar (Get-ExactMethod ([object]) 'GetType' @())) (Get-ExactProperty ([type]) 'FullName')),
+            (New-ClrProperty (New-ClrCall $cause (Get-ExactMethod ([object]) 'GetType' @())) (Get-ExactProperty ([type]) 'FullName')),
             (New-ClrConstant ': ' ([string])),
-            (New-ClrProperty $errorVar (Get-ExactProperty ([Exception]) 'Message')))
+            (New-ClrProperty $cause (Get-ExactProperty ([Exception]) 'Message')))
         $catch = [Linq.Expressions.Expression]::Catch($errorVar, (New-ClrBlock @() @(
             [Linq.Expressions.Expression]::TryCatch(
                 (New-ClrBlock @() @((& $log $errorPriority $describe), [Linq.Expressions.Expression]::Empty())),
                 [Linq.Expressions.Expression]::Catch([Exception], [Linq.Expressions.Expression]::Empty())),
             (New-ClrProperty $errorVar (Get-ExactProperty ([Exception]) 'HResult')))))
+        # Android does not supply HOME. SMA's fallback lives under Android's
+        # setgid cache and can fail its exact-mode check during log startup.
+        $appHome = [Linq.Expressions.Expression]::Variable([string], 'appHome')
+        $homeName = New-ClrConstant 'HOME' ([string])
+        $setEnvironment = Get-ExactMethod ([Environment]) 'SetEnvironmentVariable' @([string], [string])
+        $initializeHome = [Linq.Expressions.Expression]::IfThen(
+            (New-StaticCall (Get-ExactMethod ([string]) 'IsNullOrEmpty' @([string])) @(
+                (New-StaticCall (Get-ExactMethod ([Environment]) 'GetEnvironmentVariable' @([string])) @($homeName)))),
+            (New-ClrBlock @($appHome) @(
+                (New-ClrAssign $appHome (New-StaticCall (Get-ExactMethod ([IO.Path]) 'Combine' @([string], [string])) @(
+                    (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')),
+                    (New-ClrConstant 'home' ([string]))))),
+                (New-StaticCall (Get-ExactMethod ([IO.Directory]) 'CreateDirectory' @([string], [IO.UnixFileMode])) @(
+                    $appHome, (New-ClrConstant ([IO.UnixFileMode]'UserRead,UserWrite,UserExecute') ([IO.UnixFileMode])))),
+                (New-StaticCall $setEnvironment @($homeName, $appHome)))))
         [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
             ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @() @(
                 # Set this before the separate Run method can JIT/load SMA.
                 # lib/Telemetry.cs: its static constructor returns before
                 # creating an Application Insights client when opted out.
-                (New-StaticCall (Get-ExactMethod ([Environment]) 'SetEnvironmentVariable' @([string], [string])) @(
+                (New-StaticCall $setEnvironment @(
                     (New-ClrConstant 'POWERSHELL_TELEMETRY_OPTOUT' ([string])),
                     (New-ClrConstant '1' ([string])))),
+                $initializeHome,
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark 'PEERS REGISTERED 2'),
                 (New-StaticCall $run @($nativeActivity)))), $catch)))
