@@ -16,6 +16,34 @@ class SettingsTab : WorkspaceTab {
     [string] $Path
     [string] $Warning
 
+    # Shared with Show-WorkspaceSettings. Keep card order, actions and
+    # colors together across the Canvas and pre-runspace presentations.
+    [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition')
+    [string[]] $Sections = @('Appearance','Feedback')
+    [int] $CardColor = 0xff303030
+    [int] $PageColor = 0xff202020
+    [int] $AccentColor = 0xff60cdff
+    [int] $LabelColor = 0xfff5f5f5
+    [int] $HintColor = 0xffbbbbbf
+
+    [bool] Enabled([int] $Row) {
+        if ($Row -eq 1) { return $this.Highlight }
+        if ($Row -eq 2) { return $this.Sound }
+        if ($Row -eq 3) { return $this.Haptics }
+        if ($Row -eq 4) { return $this.Ime }
+        return $false
+    }
+
+    [int] Track([int] $Row) {
+        if ($this.Enabled($Row)) { return $this.AccentColor }
+        return 0xff686868
+    }
+
+    [int] Thumb([int] $Row) {
+        if ($this.Enabled($Row)) { return 0xff122638 }
+        return $this.LabelColor
+    }
+
     SettingsTab() { $this.Caption = 'Settings' }
 
     [void] Load([string] $File) {
@@ -216,6 +244,7 @@ class AndroidSettings {
     [Func[IntPtr,IntPtr,IntPtr]] $NewStringUTF
     [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $GetMethodID
     [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $NewObjectA
+    [Func[IntPtr,IntPtr,IntPtr,IntPtr,IntPtr]] $CallObjectMethodA
     [Action[IntPtr,IntPtr,IntPtr,IntPtr]] $CallVoidMethodA
     [Func[IntPtr,IntPtr,IntPtr,IntPtr,int]] $CallIntMethodA
     [Func[IntPtr,int,int]] $PushLocalFrame
@@ -239,7 +268,7 @@ class AndroidSettings {
         $this.Peer = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,24)
         $this.Workspace = [ConsoleTabs]$Initial
         [AndroidSettings]::Current = $this
-        if ($this.PushLocalFrame.Invoke($this.Env,160) -lt 0) { $this.Check('PushLocalFrame'); throw 'Local frame unavailable' }
+        if ($this.PushLocalFrame.Invoke($this.Env,320) -lt 0) { $this.Check('PushLocalFrame'); throw 'Local frame unavailable' }
         try { $this.Show() }
         finally { [void]$this.PopLocalFrame.Invoke($this.Env,[IntPtr]::Zero) }
     }
@@ -285,6 +314,7 @@ class AndroidSettings {
             }
             else {
                 $panel.Workspace.Settings.Change($command)
+                if ($command -le 4) { $panel.SwitchStyle($View,$command) }
                 $panel.Title()
                 $panel.Report('WORKSPACE Settings changed')
             }
@@ -320,6 +350,12 @@ class AndroidSettings {
         try {
             $cl = $this.FindClass.Invoke($this.Env,$p)
             $this.Check($Name)
+            if ($Name -eq 'android/graphics/drawable/GradientDrawable') {
+                $empty = $this.Lookup($cl,'<init>','()V')
+                $drawable = $this.NewObjectA.Invoke($this.Env,$cl,$empty,[IntPtr]::Zero)
+                $this.Check($Name)
+                return $drawable
+            }
             $id = $this.Lookup($cl,'<init>','(Landroid/content/Context;)V')
             $arg = [Runtime.InteropServices.Marshal]::AllocHGlobal(8)
             try {
@@ -357,13 +393,159 @@ class AndroidSettings {
         finally { [Runtime.InteropServices.Marshal]::FreeCoTaskMem($p) }
     }
 
+    # Resolve child views from the retained dialog, never retain local handles
+    # between callbacks. Their text and accessibility state stay in Android.
+    [IntPtr] Child([int] $Id) {
+        $cl = $this.GetObjectClass.Invoke($this.Env,$this.Dialog)
+        $this.Check('Dialog')
+        $method = $this.Lookup($cl,'findViewById','(I)Landroid/view/View;')
+        $argsPtr = [Runtime.InteropServices.Marshal]::AllocHGlobal(8)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,[long]$Id)
+            $childView = $this.CallObjectMethodA.Invoke($this.Env,$this.Dialog,$method,$argsPtr)
+            $this.Check('findViewById')
+            if ($childView -eq [IntPtr]::Zero) { throw 'Missing settings view' }
+            return $childView
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($argsPtr) }
+    }
+
+    [void] SizeText([IntPtr] $View, [float] $Sp) {
+        $this.Set($View,'setTextSize','(F)V',[IntPtr]::new([BitConverter]::SingleToInt32Bits($Sp)))
+    }
+
+    [void] Pad([IntPtr] $View,[int] $Horizontal,[int] $Vertical) {
+        $cl = $this.GetObjectClass.Invoke($this.Env,$View)
+        $this.Check('View padding')
+        $method = $this.Lookup($cl,'setPadding','(IIII)V')
+        $argsPtr = [Runtime.InteropServices.Marshal]::AllocHGlobal(32)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,0,[long]$Horizontal)
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,8,[long]$Vertical)
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,16,[long]$Horizontal)
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,24,[long]$Vertical)
+            $this.CallVoidMethodA.Invoke($this.Env,$View,$method,$argsPtr)
+            $this.Check('setPadding')
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($argsPtr) }
+    }
+
+    [void] Pair([IntPtr] $View,[string] $Name,[int] $X,[int] $Y) {
+        $cl = $this.GetObjectClass.Invoke($this.Env,$View)
+        $this.Check($Name)
+        $method = $this.Lookup($cl,$Name,'(II)V')
+        $argsPtr = [Runtime.InteropServices.Marshal]::AllocHGlobal(16)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,0,[long]$X)
+            [Runtime.InteropServices.Marshal]::WriteInt64($argsPtr,8,[long]$Y)
+            $this.CallVoidMethodA.Invoke($this.Env,$View,$method,$argsPtr)
+            $this.Check($Name)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($argsPtr) }
+    }
+
+    [IntPtr] Shape([int] $Color,[float] $Radius,[int] $Width,[int] $Height) {
+        $shapeRef = $this.Widget('android/graphics/drawable/GradientDrawable')
+        $this.Set($shapeRef,'setColor','(I)V',[IntPtr]::new($Color))
+        $this.Set($shapeRef,'setCornerRadius','(F)V',[IntPtr]::new([BitConverter]::SingleToInt32Bits($Radius)))
+        if ($Height -gt 0) { $this.Pair($shapeRef,'setSize',$Width,$Height) }
+        return $shapeRef
+    }
+
+    [void] Background([IntPtr] $View,[int] $Color) {
+        $shapeRef = $this.Shape($Color,[float]($this.LineHeight * 0.22),0,0)
+        $this.Set($View,'setBackground','(Landroid/graphics/drawable/Drawable;)V',$shapeRef)
+    }
+
+    [void] SwitchStyle([IntPtr] $View,[int] $Id) {
+        # The console's 0.86 x 0.44 track, using Android's switch input
+        # and accessibility semantics. Reuse the same state palette.
+        $prefs = $this.Workspace.Settings
+        $unit = $this.LineHeight * 1.54
+        $height = [int]($unit * 0.44)
+        $trackRef = $this.Shape($prefs.Track($Id),[float]$height,[int]($unit * 0.86),$height)
+        $thumbRef = $this.Shape($prefs.Thumb($Id),[float]$height,$height,$height)
+        $this.Set($View,'setTrackDrawable','(Landroid/graphics/drawable/Drawable;)V',$trackRef)
+        $this.Set($View,'setThumbDrawable','(Landroid/graphics/drawable/Drawable;)V',$thumbRef)
+    }
+
+    [void] Expand([IntPtr] $DialogRef) {
+        $cl = $this.GetObjectClass.Invoke($this.Env,$DialogRef)
+        $this.Check('Dialog window')
+        $method = $this.Lookup($cl,'getWindow','()Landroid/view/Window;')
+        $win = $this.CallObjectMethodA.Invoke($this.Env,$DialogRef,$method,[IntPtr]::Zero)
+        $this.Check('getWindow')
+        if ($win -eq [IntPtr]::Zero) { throw 'No dialog window' }
+        $bg = $this.Shape($this.Workspace.Settings.PageColor,0.0,0,0)
+        $this.Set($win,'setBackgroundDrawable','(Landroid/graphics/drawable/Drawable;)V',$bg)
+        $this.Pair($win,'setLayout',-1,-1)
+    }
+
+    [int] $LineHeight
+
+    [void] Heading([IntPtr] $Parent,[int] $Id,[string] $Text,[float] $Sp) {
+        $view = $this.Widget('android/widget/TextView')
+        $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
+        $this.SizeText($view,$Sp)
+        $this.Label($view,'setText',$Text)
+        $prefs = $this.Workspace.Settings
+        if ($Id -eq 10) {
+            $cl = $this.GetObjectClass.Invoke($this.Env,$view)
+            $this.Check('TextView')
+            $method = $this.Lookup($cl,'getLineHeight','()I')
+            $this.LineHeight = $this.CallIntMethodA.Invoke($this.Env,$view,$method,[IntPtr]::Zero)
+            $this.Check('getLineHeight')
+            $inset = [int]($this.LineHeight * 0.68)
+            $this.Pad($Parent,$inset,$inset)
+            $this.Set($view,'setTextColor','(I)V',[IntPtr]::new($prefs.LabelColor))
+            $this.Set($view,'setAccessibilityHeading','(Z)V',[IntPtr]::new(1))
+        }
+        elseif ($Id -eq 11) {
+            $this.Background($view,0xff0c0c0c)
+            $this.Set($view,'setTextColor','(I)V',[IntPtr]::new(-4007186))
+            $this.Pad($view,[int]($this.LineHeight * 0.48),[int]($this.LineHeight * 0.38))
+        }
+        else {
+            $color = $prefs.HintColor
+            if ($Id -eq 12) { $color = $prefs.AccentColor }
+            $this.Set($view,'setTextColor','(I)V',[IntPtr]::new($color))
+            $this.Pad($view,0,[int]($this.LineHeight * 0.25))
+        }
+        $this.Set($Parent,'addView','(Landroid/view/View;)V',$view)
+    }
+
     [void] AddRow([IntPtr] $Parent,[int] $Id,[string] $Text,[bool] $Checked) {
         $kind = 'android/widget/Button'
         if ($Id -le 4) { $kind = 'android/widget/Switch' }
         $view = $this.Widget($kind)
         $this.Label($view,'setText',$Text)
         $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
-        $this.Set($view,'setMinimumHeight','(I)V',[IntPtr]::new(144))
+        $prefs = $this.Workspace.Settings
+        $this.SizeText($view,15.0)
+        $this.Background($view,$prefs.CardColor)
+        $this.Set($view,'setTextColor','(I)V',[IntPtr]::new($prefs.LabelColor))
+        $this.Set($view,'setMinimumHeight','(I)V',[IntPtr]::new([int]($this.LineHeight * 1.70)))
+        if ($Id -le 4) {
+            $this.Pad($view,[int]($this.LineHeight * 0.5),0)
+            $this.Set($view,'setSwitchPadding','(I)V',[IntPtr]::new([int]($this.LineHeight * 0.35)))
+            $this.Set($view,'setTrackTintList','(Landroid/content/res/ColorStateList;)V',[IntPtr]::Zero)
+            $this.Set($view,'setThumbTintList','(Landroid/content/res/ColorStateList;)V',[IntPtr]::Zero)
+            $this.Set($view,'setSplitTrack','(Z)V',[IntPtr]::Zero)
+            $this.SwitchStyle($view,$Id)
+        }
+        else {
+            $this.Set($view,'setAllCaps','(Z)V',[IntPtr]::Zero)
+            if ($Id -eq 5 -or $Id -eq 7) {
+                if ($Id -eq 5) { $this.Label($view,'setContentDescription','Decrease text size') }
+                else { $this.Label($view,'setContentDescription','Increase text size') }
+                $this.SizeText($view,21.0)
+                $this.Set($view,'setMinWidth','(I)V',[IntPtr]::new([int]($this.LineHeight * 2.45)))
+            }
+            if ($Id -eq 8) {
+                $this.Background($view,$prefs.AccentColor)
+                $this.Set($view,'setTextColor','(I)V',[IntPtr]::new(-15987700))
+            }
+        }
         if ($Checked) { $this.Set($view,'setChecked','(Z)V',[IntPtr]::new(1)) }
         $this.Set($view,'setOnClickListener','(Landroid/view/View$OnClickListener;)V',$this.Peer)
         $this.Set($Parent,'addView','(Landroid/view/View;)V',$view)
@@ -376,13 +558,26 @@ class AndroidSettings {
         $scroll = $this.Widget('android/widget/ScrollView')
         $list = $this.Widget('android/widget/LinearLayout')
         $this.Set($list,'setOrientation','(I)V',[IntPtr]::new(1))
-        $this.AddRow($list,1,'Syntax highlighting',$prefs.Highlight)
-        $this.AddRow($list,2,'Scroll boundary sound',$prefs.Sound)
-        $this.AddRow($list,3,'Touch vibration',$prefs.Haptics)
-        $this.AddRow($list,4,'IME composition',$prefs.Ime)
-        $this.AddRow($list,5,'Smaller text',$false)
-        $this.AddRow($list,6,'Reset text size',$false)
-        $this.AddRow($list,7,'Larger text',$false)
+        $this.Set($list,'setBackgroundColor','(I)V',[IntPtr]::new($prefs.PageColor))
+        $this.Heading($list,10,'Settings',26.0)
+        $gap = [int]($this.LineHeight * 0.12)
+        $separator = $this.Shape($prefs.PageColor,0.0,$gap,$gap)
+        $this.Set($list,'setDividerDrawable','(Landroid/graphics/drawable/Drawable;)V',$separator)
+        $this.Set($list,'setShowDividers','(I)V',[IntPtr]::new(2))
+        $this.Heading($list,13,$prefs.Sections[0],15.0)
+        $this.Heading($list,12,$prefs.Labels[0],14.0)
+        $this.Heading($list,11,'PS> Get-Date',16.0)
+        $sizes = $this.Widget('android/widget/LinearLayout')
+        $this.Set($sizes,'setGravity','(I)V',[IntPtr]::new(17))
+        $this.Background($sizes,$prefs.CardColor)
+        $this.AddRow($sizes,5,'-',$false)
+        $this.AddRow($sizes,6,'Reset',$false)
+        $this.AddRow($sizes,7,'+',$false)
+        $this.Set($list,'addView','(Landroid/view/View;)V',$sizes)
+        for ($i=1; $i -lt $prefs.Labels.Length; $i++) {
+            if ($i -eq 2) { $this.Heading($list,14,$prefs.Sections[1],15.0) }
+            $this.AddRow($list,$i,$prefs.Labels[$i],$prefs.Enabled($i))
+        }
         $this.AddRow($list,8,'Open PowerShell',$false)
         $this.AddRow($list,9,'Close',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
@@ -391,6 +586,7 @@ class AndroidSettings {
         $this.Check('NewGlobalRef')
         $this.Title()
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
+        $this.Expand($dialogRef)
         $this.Report('WORKSPACE Settings ready')
     }
 
@@ -399,6 +595,10 @@ class AndroidSettings {
         $text = 'Settings   ' + $prefs.Zoom.ToString() + '%'
         if ($prefs.Warning) { $text = $prefs.Warning }
         $this.Label($this.Dialog,'setTitle',$text)
+        $status = $prefs.Labels[0] + '   ' + $prefs.Zoom.ToString() + '%'
+        if ($prefs.Warning) { $status = $status + '   ' + $prefs.Warning }
+        $this.Label($this.Child(12),'setText',$status)
+        $this.SizeText($this.Child(11),[float](16.0 * $prefs.Zoom / 100.0))
     }
 
     [void] Dismiss() {

@@ -109,15 +109,14 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $x = $Left + ($Width-$w)/2
     $r = $x + $w
     $font = $global:TabFont
-    $fg = ConvertTo-CanvasColor 0xf5f5f5
-    $hint = ConvertTo-CanvasColor 0xbbbbbf
-    $accent = ConvertTo-CanvasColor 0x60cdff
-    $surface = ConvertTo-CanvasColor 0x303030
+    $fg = $prefs.LabelColor
+    $hint = $prefs.HintColor
+    $accent = $prefs.AccentColor
+    $surface = $prefs.CardColor
     Add-CanvasText $Canvas 'Settings' -X $x -Y ($Top+0.84*$unit) -Size (0.51*$unit) -Color $fg -Typeface $font
-    Add-CanvasText $Canvas 'Appearance' -X $x -Y ($Top+1.55*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
-    Add-CanvasText $Canvas 'Feedback' -X $x -Y ($Top+4.69*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
-    $names = 'Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition'
-    $states = $false,$prefs.Highlight,$prefs.Sound,$prefs.Haptics,$prefs.Ime
+    Add-CanvasText $Canvas $prefs.Sections[0] -X $x -Y ($Top+1.55*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
+    Add-CanvasText $Canvas $prefs.Sections[1] -X $x -Y ($Top+4.69*$unit) -Size (0.30*$unit) -Color $hint -Typeface $font
+    $names = $prefs.Labels
     $rows = [float[]]@(1.8,2.96,4.94,6.10,7.26)
     for ($i=0; $i -lt $rows.Length; $i++) {
         $y = $Top + $rows[$i]*$unit
@@ -130,9 +129,9 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
             Add-CanvasText $Canvas '+' -X ($r-0.66*$unit) -Y ($y+0.69*$unit) -Size (0.42*$unit) -Color $accent -Typeface $font
         }
         else {
-            $track = if ($states[$i]) { $accent } else { ConvertTo-CanvasColor 0x686868 }
-            $thumb = if ($states[$i]) { ConvertTo-CanvasColor 0x122638 } else { $fg }
-            $cx = if ($states[$i]) { $r-0.46*$unit } else { $r-0.88*$unit }
+            $track = $prefs.Track($i)
+            $thumb = $prefs.Thumb($i)
+            $cx = if ($prefs.Enabled($i)) { $r-0.46*$unit } else { $r-0.88*$unit }
             Add-CanvasRoundRect $Canvas ($r-1.1*$unit) ($y+0.33*$unit) ($r-0.24*$unit) ($y+0.77*$unit) (0.22*$unit) -Color $track
             Add-CanvasCircle $Canvas $cx ($y+0.55*$unit) (0.145*$unit) -Color $thumb
         }

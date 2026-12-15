@@ -98,12 +98,41 @@ APK v2 verified, 142935610 bytes, SHA-256
   installed the APK, operated Settings and captured logs and screenshots.
   It needs exclusive USB access. Coordinate with other device jobs.
 
-Next, show the title, current zoom and save warnings inside the dialog.
-Android hides the window title on this phone. Replace fixed pixel row
-heights with density-aware spacing. Verify real typing and submission
-after handoff, then test background, resume and repeated launches.
-The console still needs SMA for drawing and dispatch. The next larger
-target is a compiled graphical app with a detachable surface.
+### Presentation sources and reuse
+
+- The shipped console grew from scripts/probes/console-screen/Profile.ps1.
+  scripts/console/Start-Console.ps1 contains Show-WorkspaceSettings and
+  Invoke-SettingsTouch. The original tab, command, Canvas, input, PTY and
+  session implementations remain the paths used after handoff.
+- SettingsTab in modules/Workspace.psm1 owns row captions, sections,
+  preference changes, persistence, switch state and colors for both views.
+  The PSC startup presenter adapts the console's rounded cards and switch
+  proportions using JNI and Android controls. The activity still owns the
+  input queue. The native dialog gives controls accessibility semantics.
+- PowerPad.ps1 Paint-Settings and PowerPadSettingCard provide the visual
+  reference for grouped rows, headings and a live type sample. See also
+  reference/powerpad.design.ts in PowerPad. The Windows renderer itself
+  stays in PowerPad. The startup view uses Android font metrics.
+- The sample is static text. It never submits a PowerShell command.
+  Text size and save warnings are rendered inside the scroll area because
+  the phone's window style can hide the dialog title.
+- The console still requires SMA for drawing and dispatch. The next step
+  is a compiled app attaching to an independently sized pixel surface.
+  Consult AndroidCanvas, the CellCanvas packed presenter and the existing
+  PowerPad viewport contract before adding another rendering path.
+
+### Shared Settings device receipt
+
+The December 15 ARM64 debug codextest update (142937649 bytes) had SHA-256
+`3406EA973547BD8D5AA7F52CE8CD6F51262B3219517B675CD7888726054033B0`.
+scripts/adb.ps1 installed it and exercised both views on the OnePlus 11.
+At 16:12:12.622 Settings reported SMA absent. Zoom and highlighting changed
+at 16:12:24 with SMA still absent. Open PowerShell at 16:12:33.259 preceded
+CreateRunspace at 16:12:33.498. Canvas Settings showed 110% and highlighting
+off, matching the startup page. Reset in Canvas restored the original
+preferences. The command 6*7 returned 42. After Home and resume the history
+remained visible and 42+1 returned 43. The save-warning test uses a missing
+directory in Test-PscSettings.ps1 rather than altering device permissions.
 
 ### Compiler handoff — ScriptType (STS)
 

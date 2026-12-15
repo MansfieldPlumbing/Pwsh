@@ -30,7 +30,11 @@ try {
         $panel.DeleteGlobalRef = { $trace.Add('release') }
         $panel.GetMethodID = {param($e,$c,$n,$s) $trace.Add($marshal::PtrToStringUTF8($n)); [IntPtr]4}
         $panel.NewObjectA = { [IntPtr]5 }
-        $panel.NewStringUTF = { [IntPtr]6 }
+        $panel.NewStringUTF = {param($e,$v) $trace.Add($marshal::PtrToStringUTF8($v)); [IntPtr]6}
+        $panel.CallObjectMethodA = {param($e,$v,$m,$argsPtr)
+            if ($argsPtr -eq [IntPtr]::Zero) { return [IntPtr]7 }
+            $marshal::ReadIntPtr($argsPtr)
+        }
         $panel.ExceptionCheck = { [byte]0 }
         $panel.IsSameObject = {param($e,$a,$b) [byte]($a -eq $b)}
         $panel.PushLocalFrame = { $trace.Add('push'); 0 }
@@ -46,6 +50,30 @@ try {
         $panel.Begin($activity,$workspace)
         if ($trace[0] -ne 'push' -or $trace[-1] -ne 'pop' -or !$trace.Contains('show') -or
             $workspace.Items.Count -or $trace.Contains('launch')) { throw 'Settings startup' }
+        if (!$trace.Contains('Text size   100%')) { throw 'Missing initial text size' }
+        $prefs = $workspace.Settings
+        foreach ($section in $prefs.Sections) {
+            if (!$trace.Contains($section)) { throw "Missing section $section" }
+        }
+        foreach ($row in 1..4) {
+            if (!$trace.Contains($prefs.Labels[$row])) { throw "Missing switch $row" }
+            $expected = if ($prefs.Enabled($row)) { 0xff60cdff } else { 0xff686868 }
+            if ($prefs.Track($row) -ne $expected) { throw "Switch palette $row" }
+        }
+        if (!$trace.Contains('setTrackDrawable') -or !$trace.Contains('setThumbDrawable')) {
+            throw 'Missing switch shapes'
+        }
+        $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]7)
+        if (!$trace.Contains('Text size   110%')) { throw 'Zoom not reflected in contents' }
+        # Force a save error in a missing child directory. The dialog title
+        # can be hidden, so the view itself needs to contain the warning.
+        $originalPath = $workspace.Settings.Path
+        $workspace.Settings.Path = Join-Path $root.FullName 'missing/workspace.prefs'
+        $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]5)
+        if (!$trace.Contains('Text size   100%   Changes apply until restart')) { throw 'Save failure hidden' }
+        $workspace.Settings.Path = $originalPath
+        $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]6)
+        if ($workspace.Settings.Warning) { throw 'Successful save retained stale warning' }
         $controller::Event($activity,[IntPtr]42,7)
         $controller::Event($activity,[IntPtr]43,11)
         $controller::Event([IntPtr]44,[IntPtr]::Zero,10)
