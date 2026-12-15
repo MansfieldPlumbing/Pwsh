@@ -11,12 +11,16 @@ see docs/console-host.md.
 #>
 $ErrorActionPreference = 'Stop'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'AndroidCanvas.psm1'))
+if ($InitialWorkspace) { [void][Reflection.Assembly]::Load('Pwsh.Terminal') }
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'Console.psm1'))
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'ConsoleSession.psm1'))
-Initialize-AndroidCanvas -NativeActivity $NativeActivityHandle
+Initialize-AndroidCanvas -NativeActivity $NativeActivityHandle -PscInterop:($null -ne $InitialWorkspace)
 $global:TabFont = Get-AndroidSystemTypeface SANS_SERIF
-$global:ConsoleTabs = New-ConsoleTabs
-$global:ConsoleTabs.Settings.Load([IO.Path]::Combine([AppContext]::BaseDirectory,'workspace.prefs'))
+if ($InitialWorkspace) {
+    $global:ConsoleTabs = $InitialWorkspace
+    Write-AndroidLog "WORKSPACE adopted $($global:ConsoleTabs.GetType().Assembly.GetName().Name)"
+}
+else { $global:ConsoleTabs = New-ConsoleTabs -Directory ([AppContext]::BaseDirectory) }
 $nativeError = $null
 $nativeModule = [IO.Path]::Combine($PSScriptRoot, 'ConsoleNative.psm1')
 $sessionOptions = @{}
@@ -202,17 +206,16 @@ Register-WindowDrawHandler {
     $size = Get-CanvasSize $Canvas
     $inset = Get-SystemBarInsets -Keyboard
     $global:KeyboardInset = $inset.Bottom
-    $areaW = $size.Width - $inset.Left - $inset.Right; $areaH = $size.Height - $inset.Top - $inset.Bottom
-    $bar = [float][Math]::Min($areaH / 5, [Math]::Min($size.Width,$size.Height) / 8)
-    $gridTop = $inset.Top + $bar
-    $areaH -= $bar
     $tabs = $global:ConsoleTabs
+    if (!$tabs.Layout($size.Width,$size.Height,$inset.Left,$inset.Top,$inset.Right,$inset.Bottom)) { return }
+    $areaW = $tabs.ContentWidth; $areaH = $tabs.ContentHeight
+    $bar = $tabs.BarHeight
+    $gridTop = $tabs.ContentTop
     $settingsOpen = $tabs.Active -eq $tabs.Settings
     $background = if ($settingsOpen) { 0x202020 } else { 0x0c0c0c }
     Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor $background)
-    $gear = [float][Math]::Min($bar,$areaW/7)
+    $gear = $tabs.MenuWidth
     $gearLeft = $inset.Left+$areaW-$gear
-    $tabs.Arrange(($areaW-$gear), $bar)
     $b = $tabs.Button
     $top = $inset.Top + 0.12*$bar
     $base = $top + 0.55*$bar
@@ -391,7 +394,7 @@ Register-LooperTimer -Name Terminal -OnElapsed {
     if ($dirty) { Request-WindowDraw }
 }
 Register-LooperTimer -Name Command -OnElapsed {
-    if ($global:ConsoleTabs.Drain()) { Start-LooperTimer -Name Command -Milliseconds 40 }
+    if ((Receive-ConsoleTabs $global:ConsoleTabs)) { Start-LooperTimer -Name Command -Milliseconds 40 }
     Request-WindowDraw
 }
 Register-ActivityDestroyHandler {

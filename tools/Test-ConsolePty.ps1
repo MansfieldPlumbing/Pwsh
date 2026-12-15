@@ -106,7 +106,7 @@ try {
     $tabs.OpenSettings()
     Add-TerminalTab $tabs test
     $tab = $tabs.Active
-    if (!$tab.Busy() -or !$tab.Model.Terminal -or $tabs.Drain() -or $tab.Session) { throw 'Terminal acquired a worker.' }
+    if (!$tab.Busy() -or !$tab.Model.Terminal -or (Receive-ConsoleTabs $tabs) -or $tab.Session) { throw 'Terminal acquired a worker.' }
     $tab.Close()
     if ($tab.Busy() -or $state.Killed -ne 2 -or $state.Closed -ne 5) { throw 'Tab failed to stop its child.' }
     'PASS PTY spawn, resize, partial input, split UTF-8, post-exit drain, cancellation and failed spawn'

@@ -6,6 +6,31 @@ The console core it builds on is specified in
 [implementation-plan.md](implementation-plan.md) and
 [work-managed-ui.md](work-managed-ui.md).
 
+## December 15 compiled workspace
+
+Use PowerShell 7.7 and supply `-Startup ConsoleHost -PscPath <path-to-PSC.ps1>`
+to setup.ps1 with the usual signing and payload arguments. Without PscPath
+the same workspace declarations run as PowerShell source. The PSC build
+packages three CoreLib-only assemblies in the mapped store.
+
+- Pwsh.Workspace opens tabs and preferences before the UI runspace. It owns
+  tab state, focus, overflow, app discovery and content geometry in pixels.
+- Pwsh.Terminal supplies the VT parser, typed actions, SGR, cell packing,
+  Unicode width and palette. The viewport and editor remain in Console.psm1.
+- PSC.AndroidInterop resolves the 229 JNI functions on the owning thread.
+  AndroidCanvas retains the borrowed environment, delegates and callback roots.
+
+PSC emits IL. The installed CoreCLR JIT realizes it on ARM64. The UI still
+needs SMA for window and input callbacks, drawing and session dispatch.
+The sections below describe the original target design where it goes beyond
+this checkpoint.
+
+Run `./tools/Test-PscWorkspace.ps1 -PscPath <path-to-PSC.ps1>` in a fresh
+PowerShell 7.7 process. It exercises the packaged script boundaries, tab
+and PTY suites, terminal vectors and a synthetic JNI table. For a direct
+pixel check, place scripts/probes/graphics/Clipping.canvas.ps1 in the
+private Apps directory. A tap moves the ring inside the translated surface.
+
 ## Names
 
 A program that implements `PSHost` and runs an interactive console is a

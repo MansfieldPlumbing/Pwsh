@@ -330,11 +330,18 @@ $script:JniSlot = @{
 }
 $script:Jni = @{}
 $script:JniEnv = [IntPtr]::Zero
+$script:PscJni = $null
 
 function Get-JniFunction {
     param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @())
-    $table = $Interop::ReadIntPtr($script:JniEnv, 0)
-    New-NativeFunction ($Interop::ReadIntPtr($table, $script:JniSlot[$Name] * [IntPtr]::Size)) $Return (@([IntPtr]) + $Parameters)
+    if ($script:PscJni) {
+        $address = $script:PscJni::Address($script:JniEnv, $Name)
+    }
+    else {
+        $table = $Interop::ReadIntPtr($script:JniEnv, 0)
+        $address = $Interop::ReadIntPtr($table, $script:JniSlot[$Name] * [IntPtr]::Size)
+    }
+    New-NativeFunction $address $Return (@([IntPtr]) + $Parameters)
 }
 
 function Assert-NoJavaException([string] $Step) {
@@ -419,8 +426,11 @@ function ConvertTo-ArgbColor {
 
 function Initialize-AndroidCanvas {
     <# Binds JNI on activity->env and resolves the Canvas, Paint and Surface members this module uses. Call once, on the main thread. #>
-    param([Parameter(Mandatory)][IntPtr] $NativeActivity, [switch] $Hardware, [switch] $TraceFrameTiming)
+    param([Parameter(Mandatory)][IntPtr] $NativeActivity, [switch] $Hardware, [switch] $TraceFrameTiming, [switch] $PscInterop)
     if ($script:Activity -ne [IntPtr]::Zero) { throw 'AndroidCanvas is already initialized; choose one renderer per activity.' }
+    if ($PscInterop) {
+        $script:PscJni = [Reflection.Assembly]::Load('PSC.AndroidInterop').GetType('PscJniFunctionTable',$true)
+    }
     $script:HardwareCanvas = [bool]$Hardware
     $script:TraceFrameTiming = [bool]$TraceFrameTiming
     $script:Activity = $NativeActivity

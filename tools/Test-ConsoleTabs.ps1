@@ -5,7 +5,7 @@ Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
 $tabs = New-ConsoleTabs
 function Wait-ConsoleTabs {
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    while ($tabs.Drain()) {
+    while ((Receive-ConsoleTabs $tabs)) {
         if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'Workers failed to drain' }
         Start-Sleep -Milliseconds 15
     }
@@ -13,6 +13,12 @@ function Wait-ConsoleTabs {
 try {
     Add-ConsoleTab $tabs
     $a = $tabs.Active
+    if ($a.Id -ne 1 -or $a.Caption -cne 'PowerShell 1') { throw 'First tab identity changed' }
+    if (!$tabs.Layout(1080,2412,0,110,0,943) -or $tabs.ContentWidth -ne 1080 -or
+        $tabs.ContentHeight -ne 1224 -or $tabs.ContentTop -ne 245 -or $tabs.MenuWidth -ne 135) {
+        throw 'Keyboard viewport geometry changed'
+    }
+    if ($tabs.Layout(1080,2412,0,110,0,2302)) { throw 'Empty content area admitted' }
     if ($a.Session.Runspace) { throw 'Opening an empty tab started a PowerShell worker.' }
     $a.Model.EditorInsert('draft')
     Add-ConsoleTab $tabs -ProfilePath 'profile-path'

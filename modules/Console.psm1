@@ -36,10 +36,10 @@ class ConsoleCells {
 
     static [int[]] BuildPalette() {
         $t = [int[]]::new(256)
-        $ansi = @(0x0c0c0c, 0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd, 0xcccccc,
+        [int[]] $ansi = @(0x0c0c0c, 0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd, 0xcccccc,
                   0x767676, 0xe74856, 0x16c60c, 0xf9f1a5, 0x3b78ff, 0xb4009e, 0x61d6d6, 0xf2f2f2)
         for ($i = 0; $i -lt 16; $i++) { $t[$i] = $ansi[$i] }
-        $levels = @(0, 95, 135, 175, 215, 255)
+        [int[]] $levels = @(0, 95, 135, 175, 215, 255)
         for ($r = 0; $r -lt 6; $r++) { for ($g = 0; $g -lt 6; $g++) { for ($b = 0; $b -lt 6; $b++) {
             $t[16 + 36 * $r + 6 * $g + $b] = ($levels[$r] -shl 16) -bor ($levels[$g] -shl 8) -bor $levels[$b]
         } } }
@@ -371,7 +371,8 @@ class ConsoleParser {
 class ConsoleSgr {
     static [ConsoleStyle] Apply([ConsoleStyle] $style, [int[]] $params) {
         $s = $style.Clone()
-        [int[]] $list = if ($params.Length -eq 0) { @(0) } else { $params }
+        [int[]] $list = $params
+        if (!$list.Length) { $list = [int[]]::new(1) }
         for ($i = 0; $i -lt $list.Length; $i++) {
             $p = $list[$i]
             if ($p -eq 0) { $s = [ConsoleStyle]::new() }

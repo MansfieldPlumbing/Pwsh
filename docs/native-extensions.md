@@ -69,7 +69,13 @@ $digest = (Get-FileHash ./pwsh-stdio.elf -Algorithm SHA256).Hash
 ./setup.ps1 -Headless -Startup ConsoleHost -Step 9 -AcceptWritePlan -NativeExecutable ./pwsh-stdio.elf -NativeExecutableSha256 $digest
 ```
 
-The option admits one pinned static ARM64 ELF executable and selects Android
+Pass arrays to package more than one tool in a PowerShell invocation. For
+example, use `-NativeExecutable @($first,$second) -NativeExecutableSha256 @($firstHash,$secondHash)`.
+Supply independently verified SHA-256 values in the same order. Duplicate
+logical names and incomplete digest lists are rejected before acquisition.
+Each installed tool receives its own Terminal menu item.
+
+The option admits pinned static ARM64 ELF executables and selects Android
 API 28 as the minimum for bionic's spawn interface. The signer covers
 the executable in `lib/arm64-v8a/libpwsh-tool-pwsh-stdio.so`. The console
 resolves that name in Android's installer-owned `nativeLibraryDir` and

@@ -64,11 +64,11 @@ param(
 
     [string] $OutputDirectory = '',
 
-    # Explicit PSC source used for unsigned archive assembly in step 8.
+    # Explicit PSC source for the ConsoleHost workspace and APK archive.
     [string] $PscPath = '',
 
-    [string] $NativeExecutable = '',
-    [string] $NativeExecutableSha256 = '',
+    [string[]] $NativeExecutable = @(),
+    [string[]] $NativeExecutableSha256 = @(),
 
     # The APK signing identity (PKCS#12). Rebuilds must reuse it: Android
     # refuses to upgrade an installed app whose signer changed.
@@ -152,8 +152,16 @@ if ($NativeExecutable -or $NativeExecutableSha256) {
     if ($Architecture -cne 'arm64' -or $Startup -cne 'ConsoleHost') {
         throw '-NativeExecutable requires ARM64 ConsoleHost.'
     }
-    if (-not $NativeExecutable -or $NativeExecutableSha256 -notmatch '\A[0-9a-f]{64}\z') {
-        throw 'Supply -NativeExecutable and its pinned -NativeExecutableSha256 together.'
+    if ($NativeExecutable.Count -ne $NativeExecutableSha256.Count) {
+        throw 'Supply one pinned -NativeExecutableSha256 per -NativeExecutable in the same order.'
+    }
+    $toolNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i=0; $i -lt $NativeExecutable.Count; $i++) {
+        $toolName = [IO.Path]::GetFileNameWithoutExtension($NativeExecutable[$i])
+        if ($toolName -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z' -or !$toolNames.Add($toolName)) {
+            throw "Invalid or duplicate native tool name '$toolName'."
+        }
+        if ($NativeExecutableSha256[$i] -notmatch '\A[0-9a-f]{64}\z') { throw "Invalid SHA-256 for '$toolName'." }
     }
 }
 $script:MinimumSdkVersion = if ($NativeExecutable) { 28 } else { 26 } # bionic posix_spawn is available from API 28
@@ -210,9 +218,10 @@ OPTIONS
                               8  Assemble the unsigned APK archive
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
-  -PscPath <path>           Use this PSC revision for unsigned APK assembly.
-  -NativeExecutable <path> Package one static ARM64 ELF for ConsoleHost.
-  -NativeExecutableSha256  Required SHA-256 of that executable.
+  -PscPath <path>           Compile the ConsoleHost workspace with PSC and
+                            use the same compiler for APK assembly.
+  -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
+  -NativeExecutableSha256  One SHA-256 per input, in matching order.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
                             pinned identity. A missing key is never created.
@@ -2645,7 +2654,85 @@ function Test-NativePeerMethods {
     }
 }
 
+function New-PscDeclarationImage {
+    param([string] $Compiler, [string] $Directory, [string] $Name,
+          [Management.Automation.Language.ScriptBlockAst] $Scope, [string[]] $Classes)
+    $stage = [IO.Path]::Combine($Directory,'psc-' + [guid]::NewGuid().ToString('N'))
+    $image = [IO.Path]::Combine($stage,"$Name.dll")
+    [void][IO.Directory]::CreateDirectory($stage)
+    try {
+        $null = & $Compiler -Mode Compile -SourceAst $Scope -DeclarationsOnly -Deterministic `
+            -ClassNames $Classes -OutputPath $image -ErrorAction Stop
+        $bytes = [IO.File]::ReadAllBytes($image)
+        $assembly = [Reflection.Assembly]::Load($bytes)
+        if ($assembly.GetName().Name -cne $Name -or
+            @($assembly.GetReferencedAssemblies() | Where-Object Name -cne 'System.Private.CoreLib').Count) {
+            throw "Expected $Name referencing only CoreLib."
+        }
+        foreach ($class in $Classes) { [void]$assembly.GetType($class,$true) }
+        return [pscustomobject]@{ Bytes=$bytes; Assembly=$assembly }
+    }
+    finally {
+        [IO.File]::Delete($image)
+        [IO.Directory]::Delete($stage)
+    }
+}
+
+function New-PscAndroidInteropImage {
+    param([string] $Compiler, [string] $Directory, [System.Collections.IDictionary] $Slots)
+    # Borrow PSC's declaration scope. AndroidCanvas owns the JNIEnv lifetime.
+    $api = & $Compiler -Mode Api -ErrorAction Stop
+    $document = $api.OpenDocument($Compiler)
+    $declarations = $document.Query('Declaration','PscJniFunctionTable','',2)
+    if ($declarations.Count -ne 1) { throw 'PSC must supply one PscJniFunctionTable.' }
+    $scope = $declarations[0].Target.Parent.Parent
+    $image = New-PscDeclarationImage $Compiler $Directory 'PSC.AndroidInterop' $scope @('PscJniSlot','PscJniFunctionTable')
+    $enum = $image.Assembly.GetType('PscJniSlot',$true)
+    $names = $enum.GetEnumNames()
+    if ($names.Length -ne ($Slots.Count - 4)) { throw 'PSC JNI function count differs from jni.h.' }
+    foreach ($name in $names) {
+        if (!$Slots.Contains($name) -or $Slots[$name] -ne [int][Enum]::Parse($enum,$name)) {
+            throw "PSC JNI slot '$name' differs from jni.h."
+        }
+    }
+    return ,$image.Bytes
+}
+
+function New-PscModuleImage {
+    param([string] $Compiler, [string] $Directory, [string] $Name, [string] $Source, [string[]] $Classes)
+    $errors = $null
+    $scope = [Management.Automation.Language.Parser]::ParseFile($Source,[ref]$null,[ref]$errors)
+    if ($errors) { throw $errors[0] }
+    $image = New-PscDeclarationImage $Compiler $Directory $Name $scope $Classes
+    # Remove exactly the lowered top-level declarations from the packaged
+    # script, using the same parser-owned extents passed to the compiler.
+    $text = $scope.Extent.Text
+    $selected = @($scope.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.TypeDefinitionAst] -and $_.Name -cin $Classes
+    })
+    if ($selected.Count -ne $Classes.Count) { throw "Incomplete declaration selection for $Name." }
+    for ($i=$selected.Count-1; $i -ge 0; $i--) {
+        $extent = $selected[$i].Extent
+        $text = $text.Remove($extent.StartOffset,$extent.EndOffset-$extent.StartOffset)
+    }
+    return [pscustomobject]@{ Bytes=$image.Bytes; Assembly=$image.Assembly; Script=[Text.Encoding]::UTF8.GetBytes($text) }
+}
+
+function New-PscWorkspaceImages {
+    param([string] $Compiler, [string] $Directory)
+    $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
+        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') @('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs')
+    $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
+        (Join-Path $script:RepositoryRoot 'modules/Console.psm1') @(
+            'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr')
+    $type = $workspace.Assembly.GetType('ConsoleTabs',$true)
+    if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing workspace entry.' }
+    $script:ConsoleScriptBytes = $terminal.Script
+    return [pscustomobject]@{ Workspace=$workspace.Bytes; Terminal=$terminal.Bytes; Type=$type }
+}
+
 function New-ManagedHostAssemblyBytes {
+    param([type] $WorkspaceType)
     # Dev.MansfieldPlumbing.Pwsh: the managed entries the emitted native host
     # reaches through coreclr_create_delegate. It references SMA and CoreLib
     # only; no Android binding assembly is loaded or referenced.
@@ -2681,6 +2768,12 @@ function New-ManagedHostAssemblyBytes {
         # Borrowed for this NativeActivity invocation; never publish one
         # process-global current Activity. native_activity.h owns its lifetime.
         $nativeActivity = [Linq.Expressions.Expression]::Parameter([IntPtr], 'nativeActivity')
+        $workspace = [Linq.Expressions.Expression]::Parameter([object], 'workspace')
+        $openWorkspace = New-ClrConstant $null ([object])
+        if ($WorkspaceType) {
+            $openWorkspace = New-StaticCall (Get-ExactMethod $WorkspaceType 'Open' @([string])) @(
+                (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')))
+        }
         $runspaceType = [Management.Automation.Runspaces.Runspace]
         $issVar = [Linq.Expressions.Expression]::Variable([Management.Automation.Runspaces.InitialSessionState], 'iss')
         $runspaceVar = [Linq.Expressions.Expression]::Variable($runspaceType, 'runspace')
@@ -2961,6 +3054,8 @@ function New-ManagedHostAssemblyBytes {
             # Revocation at onDestroy belongs to the lifecycle gate.
             (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
                 (New-ClrConstant 'NativeActivityHandle' ([string])), [Linq.Expressions.Expression]::Convert($nativeActivity, [object]))),
+            (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
+                (New-ClrConstant 'InitialWorkspace' ([string])), $workspace)),
             (New-ClrAssign $shellVar (New-StaticCall (Get-ExactMethod ([powershell]) 'Create' @($runspaceType)) @($runspaceVar))),
             (New-ClrCall $shellVar (Get-ExactMethod ([powershell]) 'AddScript' @([string])) @((New-ClrConstant '0x50575348' ([string])))),
             (New-ClrAssign $resultVar $firstValue),
@@ -2969,10 +3064,10 @@ function New-ManagedHostAssemblyBytes {
                 (New-ClrCall $resultVar (Get-ExactMethod ([int]) 'ToString' @([string])) @((New-ClrConstant 'x8' ([string]))))))),
             $startPhase,
             $resultVar)
-        # Run holds every SMA reference. Admit references none, so a load or
-        # JIT failure of Run surfaces as an exception inside Admit's try.
-        $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr]) `
-            ([Func[IntPtr,int]]) @($nativeActivity) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
+        # Keep SMA references inside Run. The caller can open the compiled
+        # workspace and its preferences before JIT compilation of this method.
+        $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object]) `
+            ([Func[IntPtr,object,int]]) @($nativeActivity,$workspace) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
                 $(if ($Startup -eq 'ConsoleHost') { @($appDirVar, $userDirVar, $markerVar) } else { @() })) @($try))
         # RunPowerShell returns the HResult of any exception, and the native
         # host logs it. Report the underlying error inside its own try so the
@@ -3030,8 +3125,11 @@ function New-ManagedHostAssemblyBytes {
             (& $setPrivateDirectory 'CODEX_HOME' $privateFiles 'codex'),
             (& $setPrivateDirectory 'TMPDIR' $privateCache 'tmp'),
             (& $setPrivateDirectory 'XDG_CACHE_HOME' $privateCache 'xdg'))
+        $initial = [Linq.Expressions.Expression]::Variable([object], 'initial')
+        $ready = if ($WorkspaceType) { & $mark 'WORKSPACE PSC opened before Run' }
+                 else { [Linq.Expressions.Expression]::Empty() }
         [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
-            ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @() @(
+            ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @($initial) @(
                 # Set this before the separate Run method can JIT/load SMA.
                 # lib/Telemetry.cs: its static constructor returns before
                 # creating an Application Insights client when opted out.
@@ -3041,7 +3139,9 @@ function New-ManagedHostAssemblyBytes {
                 $initializeEnvironment,
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark 'PEERS REGISTERED 2'),
-                (New-StaticCall $run @($nativeActivity)))), $catch)))
+                (New-ClrAssign $initial $openWorkspace),
+                $ready,
+                (New-StaticCall $run @($nativeActivity,$initial)))), $catch)))
         # Gate 2a, kept as an in-process invariant: the host calls it first
         # and requires 'PWSH' (0x50575348) before it calls RunPowerShell.
         [void](Add-PersistedMethod $nativeHostType 'Admit' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @() `
@@ -3057,9 +3157,19 @@ function New-ManagedHostAssemblyBytes {
 }
 
 function Add-GeneratedAssemblyCandidates {
-    $generated = [ordered]@{
-        "$($script:ManagedNamespace).dll" = New-ManagedHostAssemblyBytes
+    $generated = [ordered]@{}
+    $workspaceType = $null
+    if ($PscPath -and $Startup -eq 'ConsoleHost') {
+        $workspace = New-PscWorkspaceImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+            -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
+        $workspaceType = $workspace.Type
+        $generated['Pwsh.Workspace.dll'] = $workspace.Workspace
+        $generated['Pwsh.Terminal.dll'] = $workspace.Terminal
+        $generated['PSC.AndroidInterop.dll'] = New-PscAndroidInteropImage `
+            -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+            -Directory ([IO.Path]::GetDirectoryName($script:ApkPath)) -Slots $script:JniFunctionTable
     }
+    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType
     foreach ($item in $generated.GetEnumerator()) {
         $script:BuildContext.PayloadCandidates.Add([pscustomobject]@{
             Name = $item.Key
@@ -3080,7 +3190,8 @@ function Invoke-SelectionStep {
     if ($Payload -ne 'Minimal') {
         throw "Payload '$Payload' is not built yet. Only Minimal is."
     }
-    $manifest = Get-MinimalAssemblyManifest
+    $manifest = @(Get-MinimalAssemblyManifest)
+    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll' }
     Add-GeneratedAssemblyCandidates
 
     $selected = [ordered]@{}
@@ -7386,6 +7497,7 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
+    if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     if ($NativeExecutable) { $files.Add((Join-Path $root 'modules/ConsoleNative.psm1')) }
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
@@ -7399,7 +7511,19 @@ function Get-StartupScriptAssets {
         if (-not [System.IO.File]::Exists($path)) { throw "Startup script asset missing: $path" }
         $name = [System.IO.Path]::GetFileName($path)
         if ($byName.ContainsKey($name)) { throw "Two startup script assets are named '$name'." }
-        $byName[$name] = [System.IO.File]::ReadAllBytes($path)
+        if ($PscPath -and $name -ceq 'Console.psm1') {
+            if (!$script:ConsoleScriptBytes) { throw 'Compile the terminal declarations before packaging.' }
+            $byName[$name] = $script:ConsoleScriptBytes
+        }
+        elseif ($PscPath -and $name -ceq 'ConsoleSession.psm1') {
+            # The mapped assembly is already loaded before the UI runspace.
+            # Do not redeclare its types in the PowerShell module.
+            $text = [IO.File]::ReadAllText($path)
+            $directive = 'using module ./Workspace.psm1'
+            if (!$text.Contains($directive)) { throw 'Workspace import missing from ConsoleSession.' }
+            $byName[$name] = [Text.Encoding]::UTF8.GetBytes($text.Replace($directive,''))
+        }
+        else { $byName[$name] = [System.IO.File]::ReadAllBytes($path) }
     }
     $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
     try {
@@ -7441,6 +7565,7 @@ function New-PscApkArchive {
 }
 
 function Read-NativeExecutableInput {
+    param([string] $NativeExecutable, [string] $NativeExecutableSha256)
     $name = [IO.Path]::GetFileNameWithoutExtension($NativeExecutable)
     if ($name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
     $path = (Resolve-Path -LiteralPath $NativeExecutable -ErrorAction Stop).ProviderPath
@@ -7520,8 +7645,8 @@ function Invoke-AssembleStep {
     foreach ($name in 'libcoreclr.so', 'libclrjit.so', 'libSystem.Native.so', 'libSystem.Globalization.Native.so', 'libSystem.IO.Compression.Native.so', 'libSystem.Security.Cryptography.Native.Android.so') {
         & $add "lib/$abi/$name" (Get-NativePayload -PackageId $runtimePack -EntryPath "runtimes/$($script:Target.Rid)/native/$name") $false 0
     }
-    if ($NativeExecutable) {
-        $tool = Read-NativeExecutableInput
+    for ($i=0; $i -lt $NativeExecutable.Count; $i++) {
+        $tool = Read-NativeExecutableInput $NativeExecutable[$i] $NativeExecutableSha256[$i]
         & $add "lib/$abi/$($tool.Name)" $tool.Bytes
         Write-Host "[PASS] Installed executable payload: $($tool.Name) | SHA-256 $($tool.Sha256)"
     }
@@ -9278,7 +9403,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup)
+              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -9290,6 +9415,7 @@ function Start-PipelineWorker {
                 CacheDirectory  = $CacheDirectory
                 OutputDirectory = $OutputDirectory
                 SigningKeyPath  = $SigningKeyPath
+                PscPath         = $PscPath
                 NativeExecutable = $NativeExecutable
                 NativeExecutableSha256 = $NativeExecutableSha256
                 Startup         = $Startup
@@ -9332,6 +9458,7 @@ function Start-PipelineWorker {
         CacheDirectory  = $CacheDirectory
         OutputDirectory = $OutputDirectory
         SigningKeyPath  = $SigningKeyPath
+        PscPath         = $PscPath
         NativeExecutable = $NativeExecutable
         NativeExecutableSha256 = $NativeExecutableSha256
         Startup         = $Startup
