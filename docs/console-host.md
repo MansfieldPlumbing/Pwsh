@@ -68,9 +68,42 @@ expected digest for a production or tools-free build.
   This exercises both native calls. Physical two-finger input remains
   a separate manual check.
 
-The next independence test is a cold launch directly into Settings.
-It should draw, accept input and persist a change before any UI runspace
-or PowerShell tab exists. The current launch still creates both.
+### Settings-first handoff, December 15
+
+Pwsh a946450 on codex/dec14-integration and PSC b2ac11b on
+codex/pwsh-unary passed the cold start test on the OnePlus 11. Add
+`-SettingsFirst` to the existing ARM64 `-Startup ConsoleHost -PscPath`
+build. Ordinary ConsoleHost still enters PowerShell immediately.
+Keep the debug codextest package and its own certificate separate from
+production. The local test build includes both pinned executables.
+APK v2 verified, 142935610 bytes, SHA-256
+`2EB238E59C44EAEBB405D4E76FAF148952D7AFEF6B83598AB36B2CC5F343FA33`.
+
+- The compiled AndroidSettings controller in modules/Workspace.psm1
+  uses Android widgets, header-derived JNI calls and the owned DEX click
+  listener. SettingsTab.Change is shared with the Canvas settings page.
+  CoreCLR starts. SMA remains packaged. The native entry still has the
+  historical name RunPowerShell, even when it only starts Settings.
+- At 11:46:29 the device reported Settings changed with SMA absent.
+  Close destroyed the controller with SMA absent. Cold restart took
+  294 ms according to am start and restored 110% zoom. Reset restored
+  the original preferences (2 100 1 1 1 0).
+- At 11:46:55.700 Open PowerShell reported SMA absent. CreateRunspace
+  followed at 11:46:55.925. The console adopted the same workspace,
+  matched ten ARM64 geometry results, and drew 49 by 51 at 11:46:59.547.
+  Connect-AndroidSurface hands the live input queue and window to the UI.
+- Run tools/Test-PscWorkspace.ps1 with -PscPath in PowerShell 7.7.
+  It includes Test-PscSettings.ps1 with synthetic JNI delegates. Source
+  tabs, parsers, input, terminal and PTY tests also passed. scripts/adb.ps1
+  installed the APK, operated Settings and captured logs and screenshots.
+  It needs exclusive USB access. Coordinate with other device jobs.
+
+Next, show the title, current zoom and save warnings inside the dialog.
+Android hides the window title on this phone. Replace fixed pixel row
+heights with density-aware spacing. Verify real typing and submission
+after handoff, then test background, resume and repeated launches.
+The console still needs SMA for drawing and dispatch. The next larger
+target is a compiled graphical app with a detachable surface.
 
 ## Names
 
