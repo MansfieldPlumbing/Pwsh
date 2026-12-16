@@ -28,7 +28,7 @@ try {
     if ($doc.LineStart(1) -ne 5 -or $doc.GetText(0,4) -ne 'test' -or $doc.Undo() -lt 0 -or $doc.GetText(0,5) -ne 'first') { throw 'Incompatible document' }
     $template=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../scripts/probes/graphics/Notepad.template.ps1'))
     $license=[IO.File]::ReadAllText((Join-Path (Split-Path $source) 'LICENSE'))
-    $header=($license -split "\r?\n" | ForEach-Object { "# $_" }) -join "`n"
+    $header=($license -split "\r?\n" | ForEach-Object { ("# $_").TrimEnd() }) -join "`n"
     $scriptText=$header+"`n"+$template.Replace('@IMAGE@',[Convert]::ToBase64String($bytes))
     [void][scriptblock]::Create($scriptText)
     [IO.File]::WriteAllText($OutputPath,$scriptText)
