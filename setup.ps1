@@ -2203,7 +2203,16 @@ function Add-SettingsEntry {
         $sessionType = $field.FieldType
         $session = $il.DeclareLocal($sessionType)
         $app = $il.DeclareLocal($PixelType)
+        # Keep only the portable application across activity recreation.
+        # The session, delegates and Android presenter are per attachment.
+        $retained = $Owner.DefineField('PixelApplication',$PixelType,[Reflection.FieldAttributes]'Private,Static')
+        $ready = $il.DefineLabel()
+        $il.Emit($op::Ldsfld,$retained)
+        $il.Emit($op::Brtrue,$ready)
         $il.Emit($op::Newobj,$PixelType.GetConstructor([type[]]@()))
+        $il.Emit($op::Stsfld,$retained)
+        $il.MarkLabel($ready)
+        $il.Emit($op::Ldsfld,$retained)
         $il.Emit($op::Stloc,$app)
         $il.Emit($op::Newobj,$sessionType.GetConstructor([type[]]@()))
         $il.Emit($op::Stloc,$session)
@@ -3981,7 +3990,7 @@ function Get-ElfConstants {
     $elfText = Import-LibSourceText -Path 'ELF.h'
     $parseNumber = {
         param([string] $Text)
-        if ($Text.StartsWith('0x')) { return [Convert]::ToUInt64($Text.Substring(2), 16) }
+        if ($Text.StartsWith('0x',[StringComparison]::OrdinalIgnoreCase)) { return [Convert]::ToUInt64($Text.Substring(2), 16) }
         return [uint64]$Text
     }
 
@@ -3989,7 +3998,7 @@ function Get-ElfConstants {
         'ET_DYN', 'EM_AARCH64', 'EM_X86_64', 'EM_ARM', 'ELFCLASS64', 'ELFCLASS32', 'ELFDATA2LSB',
         'EV_CURRENT', 'PT_LOAD', 'PT_DYNAMIC', 'PT_PHDR', 'PT_GNU_STACK',
         'PF_R', 'PF_W', 'PF_X', 'STB_GLOBAL', 'STT_OBJECT', 'STT_FUNC',
-        'DF_BIND_NOW', 'EF_ARM_EABI_VER5', 'EF_ARM_ABI_FLOAT_SOFT',
+        'DF_BIND_NOW', 'DF_1_NODELETE', 'EF_ARM_EABI_VER5', 'EF_ARM_ABI_FLOAT_SOFT',
         'SHT_STRTAB', 'SHT_DYNAMIC', 'SHF_ALLOC', 'SHF_WRITE'
     )
     foreach ($name in $wanted) {
@@ -4001,8 +4010,8 @@ function Get-ElfConstants {
     }
 
     $tagText = Import-LibSourceText -Path 'DynamicTags.def'
-    foreach ($tag in @('NULL', 'NEEDED', 'HASH', 'STRTAB', 'SYMTAB', 'RELA', 'RELASZ', 'RELAENT', 'RELACOUNT', 'REL', 'RELSZ', 'RELENT', 'STRSZ', 'SYMENT', 'SONAME', 'FLAGS')) {
-        $match = [regex]::Match($tagText, "DYNAMIC_TAG\($tag,\s*(0x[0-9a-fA-F]+|\d+)\)")
+    foreach ($tag in @('NULL', 'NEEDED', 'HASH', 'STRTAB', 'SYMTAB', 'RELA', 'RELASZ', 'RELAENT', 'RELACOUNT', 'REL', 'RELSZ', 'RELENT', 'STRSZ', 'SYMENT', 'SONAME', 'FLAGS', 'FLAGS_1')) {
+        $match = [regex]::Match($tagText, "DYNAMIC_TAG\($tag,\s*(0[xX][0-9a-fA-F]+|\d+)\)")
         if (-not $match.Success) {
             throw "DynamicTags.def does not declare 'DT_$tag'."
         }
@@ -4413,6 +4422,7 @@ function New-ElfCodeLibrary {
         # slots at At receive the address of Target (a Data, WritableData or
         # function label) through the target's RELATIVE relocation.
         [System.Collections.IDictionary] $WritableData = @{},
+        [switch] $NoDelete,
         [int] $PageSize = 16384,
         # The instruction set of Functions; the target's own when empty.
         [string] $InstructionSet = ''
@@ -4450,7 +4460,7 @@ function New-ElfCodeLibrary {
     $relocationOffset = Get-AlignedOffset ($hashOffset + $hashBytes.Length) $w
     $relocationSize = $relocationEntry * ($imports.Count + $pointerCount)
     $dynamicOffset = Get-AlignedOffset ($relocationOffset + $relocationSize) $w
-    $dynamicSize = $L.Dynamic * (11 + $Needed.Count)
+    $dynamicSize = $L.Dynamic * (11 + $Needed.Count + [int]$NoDelete.IsPresent)
     $metaEnd = $dynamicOffset + $dynamicSize
 
     $textOffset = Get-AlignedOffset $metaEnd $PageSize
@@ -4560,6 +4570,7 @@ function New-ElfCodeLibrary {
     }
 
     $entries = [System.Collections.Generic.List[object]]::new()
+    if ($NoDelete) { $entries.Add(@($elf['DT_FLAGS_1'], $elf['DF_1_NODELETE'])) }
     foreach ($lib in $Needed) { $entries.Add(@($elf['DT_NEEDED'], $strings.Offset[$lib])) }
     foreach ($e in @(
             @($elf['DT_SONAME'], $strings.Offset[$Soname]),
@@ -6383,6 +6394,10 @@ function New-NativeHostLibrary {
         @{ Op = 'add-imm'; Rd = 29; Rn = 31; Imm = 0 },
         @{ Op = 'stp'; Rt = 19; Rt2 = 20; Offset = 16 },
         @{ Op = 'mov'; Rd = 19; Rm = 0; Is64 = $true },                  # x19 = activity
+        # Android serializes onCreate on the main thread. Only reuse the
+        # process delegate, never a previous activity, peer or JNIEnv.
+        @{ Op = 'load64-data'; Rd = 0; Data = 'runPowerShell' },
+        @{ Op = 'cbnz'; Rt = 0; Is64 = $true; Label = 'attach' },
         # snprintf(baseDirectory, 512, "%s/", activity->internalDataPath)
         @{ Op = 'lea-data'; Rd = 0; Data = 'baseDirectory' },
         @{ Op = 'movz'; Rd = 1; Imm = 512; Is64 = $true },
@@ -6439,6 +6454,7 @@ function New-NativeHostLibrary {
         @{ Op = 'lea-data'; Rd = 5; Data = 'runPowerShell' },
         @{ Op = 'call-import'; Import = 'coreclr_create_delegate'; Args = 6 },
         @{ Op = 'cbnz'; Rt = 0; Is64 = $false; Label = 'runDelegateFailed' },
+        @{ Op = 'label'; Name = 'attach' },
         # Log the gate boundary, then RunPowerShell(activity); log its result.
         @{ Op = 'movz'; Rd = 0; Imm = $info; Is64 = $false },
         @{ Op = 'lea-data'; Rd = 1; Data = 'tag' },
@@ -6535,6 +6551,9 @@ function New-NativeHostLibrary {
         @{ Op = 'push'; Registers = @(4, 5, 6, 14) },
         @{ Op = 'sub-sp'; Imm = 16 },
         @{ Op = 'mov'; Rd = 4; Rm = 0 },                                  # r4 = activity
+        @{ Op = 'load-data'; Rd = 0; Data = 'runPowerShell' },
+        @{ Op = 'cmp-imm'; Rn = 0; Imm = 0 },
+        @{ Op = 'bne'; Label = 'attach' },
         # snprintf(baseDirectory, 512, "%s/", activity->internalDataPath)
         @{ Op = 'lea-data'; Rd = 0; Data = 'baseDirectory' },
         @{ Op = 'movw'; Rd = 1; Imm = 512 },
@@ -6573,7 +6592,7 @@ function New-NativeHostLibrary {
         @{ Op = 'movt'; Rd = 1; Imm = 0x5057 },
         @{ Op = 'cmp'; Rn = 0; Rm = 1 },
         @{ Op = 'bne'; Label = 'admitWrong' }
-    ) + (& $logInfo 'fmtAdmit' $true) + (& $createDelegate 'runMethodName' 'runPowerShell' 'runDelegateFailed') + (& $logInfo 'fmtBegin' $false) + @(
+    ) + (& $logInfo 'fmtAdmit' $true) + (& $createDelegate 'runMethodName' 'runPowerShell' 'runDelegateFailed') + @(@{ Op = 'label'; Name = 'attach' }) + (& $logInfo 'fmtBegin' $false) + @(
         @{ Op = 'mov'; Rd = 0; Rm = 4 }, # borrowed ANativeActivity*
         @{ Op = 'call-data'; Data = 'runPowerShell'; Args = 1 }
     ) + (& $logInfo 'fmtRun' $true) + @(
@@ -6641,6 +6660,9 @@ function New-NativeHostLibrary {
         @{ Op = 'push'; Reg = 3 },
         @{ Op = 'sub-rsp'; Imm = 8 },                                   # the 7th-argument slot; keeps calls 16-byte aligned
         @{ Op = 'mov64'; Dst = 3; Src = 7 },                            # rbx = activity
+        @{ Op = 'load64-data'; Dst = 0; Data = 'runPowerShell' },
+        @{ Op = 'test64'; Reg = 0 },
+        @{ Op = 'jnz'; Label = 'attach' },
         # snprintf(baseDirectory, 512, "%s/", activity->internalDataPath)
         @{ Op = 'lea-data'; Dst = 7; Data = 'baseDirectory' },
         @{ Op = 'movimm32'; Dst = 6; Imm = 512 },
@@ -6702,6 +6724,7 @@ function New-NativeHostLibrary {
         @{ Op = 'call-import'; Import = 'coreclr_create_delegate'; Args = 6 },
         @{ Op = 'test32'; Reg = 0 },
         @{ Op = 'jnz'; Label = 'runDelegateFailed' },
+        @{ Op = 'label'; Name = 'attach' },
         # Log the gate boundary, then RunPowerShell(activity); log its result.
         @{ Op = 'movimm32'; Dst = 7; Imm = $info },
         @{ Op = 'lea-data'; Dst = 6; Data = 'tag' },
@@ -6780,7 +6803,7 @@ function New-NativeHostLibrary {
     $functions = [ordered]@{ 'ANativeActivity_onCreate' = $onCreate; 'pwsh_assembly_probe' = $probe }
     $hostIsa = if ($Architecture -eq 'arm32') { 'T32' } else { '' }
     $library = New-ElfCodeLibrary -Soname 'libpwsh-host.so' -Needed @('libc.so', 'liblog.so', 'libcoreclr.so', $StoreLibrary) `
-        -Functions $functions -Data $data -WritableData $writable -PageSize $PageSize -InstructionSet $hostIsa
+        -Functions $functions -Data $data -WritableData $writable -PageSize $PageSize -InstructionSet $hostIsa -NoDelete
     $report = Test-ElfCodeLibrary -Library $library
 
     # The contract as emitted: size, and every member zero but the probe, whose
