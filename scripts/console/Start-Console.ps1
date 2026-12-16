@@ -77,6 +77,7 @@ function global:Update-TabFocus($Previous,$Current) {
 
 function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string] $Tool, $Target, [int] $Gap) {
     $global:SettingsPress = -1
+    $global:SettingsViewport=$null
     $previous = $global:ConsoleTabs.Active
     $global:TabPress = $null
     if ($global:EditorTab) { Hide-WorkspaceKeyboard }
@@ -130,11 +131,26 @@ function global:ConvertTo-CanvasColor([int] $Rgb) {
 function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [float] $Width, [float] $Height, [float] $Button) {
     $p = $global:ConsoleTabs.Settings
     $font = $global:TabFont
-    $cards = @($p.Cards | Where-Object Page -eq $p.Category)
-    $preview = $p.Category -eq 0
+    $cards = $p.Cards
     $wide = $Width -ge 12*$Button
-    $units = 1.6 + 1.42*$cards.Count + 1.65*[int]$preview + 1.05*[int](!$wide)
-    $u = [Math]::Min([double]$Button,[Math]::Min($Height/$units,$Width/8.2))
+    $u = [Math]::Min([double]$Button,$Width/8.2)
+    $clipTop = $Top + $(if ($wide) { 1.12*$u } else { 2.17*$u })
+    $clipEnd = $Top+$Height
+    $v=$global:SettingsViewport
+    if (!$v) { $v=@{Offset=0.0};$global:SettingsViewport=$v }
+    $v.Top=$clipTop; $v.End=$clipEnd; $v.Unit=$u
+    $v.Anchors=@()
+    $extent=0.0
+    for ($group=0;$group -lt $p.Pages.Length;$group++) {
+        $v.Anchors+=$extent
+        $extent+=$u*(1.20+1.42*@($cards | Where-Object Page -eq $group).Count)
+        if (!$group) { $extent+=1.65*$u }
+    }
+    $v.Limit=[Math]::Max(0.0,$extent+0.6*$u-($clipEnd-$clipTop))
+    $v.Offset=[Math]::Clamp([double]$v.Offset,0.0,$v.Limit)
+    $v.Commands=[Collections.Generic.List[int]]::new()
+    $v.Rect=@{}
+    $body=$false
     $widthUsed = [Math]::Min([double]$Width,17.5*$u)
     $x = $Left+($Width-$widthUsed)/2+0.26*$u
     $right = $x+$widthUsed-0.52*$u
@@ -142,6 +158,13 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $fg=$p.LabelColor; $hint=$p.HintColor; $accent=$p.AccentColor
     $addHit = {
         param($a,$b,$r,$bottom,$cmd)
+        if ($body) {
+            $v.Commands.Add($cmd)
+            $v.Rect[$cmd]=@($b,$bottom)
+            $b=[Math]::Max($clipTop,[double]$b)
+            $bottom=[Math]::Min($clipEnd,[double]$bottom)
+            if ($bottom -le $b) { return }
+        }
         $hits.Add(@{X=$a;Y=$b;R=$r;B=$bottom;Command=$cmd})
         if ($p.FocusCommand -eq $cmd) {
             Add-CanvasRect $Canvas $a ($bottom-0.04*$u) $r $bottom $accent
@@ -165,10 +188,18 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     }
     if ($wide) {
         $x+=4.02*$u
-        Add-CanvasText $Canvas $p.Pages[$p.Category] $x ($Top+0.76*$u) (0.44*$u) $fg -Typeface $font
+        $v.Rail=$x
     }
-    else { $y+=1.05*$u }
-    if ($preview) {
+    else { $v.Rail=$Left }
+    $body=$true
+    $saved=Save-CanvasState $Canvas
+    try {
+    $null=Set-CanvasClip $Canvas $x $clipTop $right $clipEnd
+    $y=$clipTop-$v.Offset
+    for ($group=0;$group -lt $p.Pages.Length;$group++) {
+    Add-CanvasText $Canvas $p.Pages[$group] $x ($y+0.77*$u) (0.5*$u) $fg -Typeface $font
+    $y+=1.2*$u
+    if ($group -eq 0) {
         Add-CanvasRoundRect $Canvas $x $y $right ($y+1.46*$u) (0.14*$u) 0xff0c0c0c
         $sz=[float]($u*0.32*$p.Zoom/100)
         $color=if ($p.Highlight) { 0xfff9f1a5 } else { $fg }
@@ -180,6 +211,7 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
         $y+=1.65*$u
     }
     foreach ($card in $cards) {
+        if ($card.Page -ne $group) { continue }
         $bottom=$y+1.32*$u
         Add-CanvasRoundRect $Canvas $x $y $right $bottom (0.13*$u) $p.CardColor
         Add-CanvasText $Canvas $card.Title ($x+0.28*$u) ($y+0.56*$u) (0.344*$u) $fg -Typeface $font
@@ -215,8 +247,31 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
         }
         $y+=1.42*$u
     }
+    }
     if ($p.Warning) { Add-CanvasText $Canvas $p.Warning $x ($y+0.3*$u) (0.25*$u) $hint -Typeface $font }
+    }
+    finally { Restore-CanvasState $Canvas $saved }
+    if ($v.Limit -gt 0) {
+        $track=$clipEnd-$clipTop
+        $thumb=$track*$track/($track+$v.Limit)
+        $y=$clipTop+($track-$thumb)*$v.Offset/$v.Limit
+        Add-CanvasRoundRect $Canvas ($right+0.08*$u) $y ($right+0.16*$u) ($y+$thumb) (0.04*$u) 0xff898989
+    }
     $global:SettingsLayout=$hits
+}
+
+function global:Move-SettingsViewport([double]$Delta) {
+    $v=$global:SettingsViewport
+    $next=[Math]::Clamp([double]($v.Offset+$Delta),0.0,$v.Limit)
+    if ($next -eq $v.Offset) { $v.Speed=0.0;return }
+    $v.Offset=$next
+    $prefs=$global:ConsoleTabs.Settings
+    $prefs.FocusCommand=-1
+    $prefs.Category=0
+    for ($i=1;$i -lt $v.Anchors.Count;$i++) {
+        if ($next+0.1*$v.Unit -ge $v.Anchors[$i] -or $next -eq $v.Limit) { $prefs.Category=$i }
+    }
+    Request-WindowDraw
 }
 
 function global:Get-SettingsHit([float] $X,[float] $Y) {
@@ -232,6 +287,8 @@ function global:Invoke-SettingsAction([int] $Command) {
     if ($Command -eq 10) { Switch-ConsoleTab 2; return }
     if ($Command -ge 100 -and $Command -lt 100+$prefs.Pages.Length) {
         $prefs.Category = $Command-100
+        $v=$global:SettingsViewport
+        $v.Offset=[Math]::Min([double]$v.Anchors[$prefs.Category],$v.Limit)
         $prefs.FocusCommand = -1
         $global:SettingsLayout = $null
     }
@@ -561,6 +618,17 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
     $l = $global:ConsoleLayout
     @([int][Math]::Floor(($Y - $l.Top) / $l.CellH), [int][Math]::Floor(($X - $l.Left) / $l.CellW))
 }
+# PowerPad Step-TouchCoast, on the owning looper. No timer when idle.
+Register-LooperTimer -Name SettingsCoast -OnElapsed {
+    $v=$global:SettingsViewport
+    if (!$v -or $v.Capture -or !$v.Speed -or $global:ConsoleTabs.Active -ne $global:ConsoleTabs.Settings) { return }
+    $now=[Environment]::TickCount64
+    $dt=[Math]::Min(0.05,($now-$v.Tick)/1000.0)
+    $v.Tick=$now
+    Move-SettingsViewport ($v.Speed*$dt)
+    $v.Speed*=[Math]::Exp(-5.5*$dt)
+    if ([Math]::Abs($v.Speed) -ge 0.1*$v.Unit) { Start-LooperTimer -Name SettingsCoast -Milliseconds 16 }
+}
 Register-LooperTimer -Name Canvas -OnElapsed {
     if ($global:ConsoleTabs.Active.App) { Request-WindowDraw }
 }
@@ -731,6 +799,7 @@ Register-InputHandler -Handle {
     # --- keys (hardware keyboard, or the soft keyboard's key events) ---
     if ($Event.Type -eq 'key') {
         if ($global:ConsoleKeyLog) { Write-AndroidLog ("KEY action {0} code {1} unicode {2} meta {3}" -f $Event.Action, $Event.KeyCode, $Event.Unicode, $Event.MetaState) }
+        if ($settingsOpen -and $global:SettingsViewport) { $global:SettingsViewport.Speed=0.0 }
         if ($settingsOpen -and $Event.KeyCode -eq 4) {
             if ($Event.Action -eq 1) { Switch-ConsoleTab 2 }
             return $true
@@ -772,11 +841,15 @@ Register-InputHandler -Handle {
             }
             elseif ($Event.KeyCode -in 19,20,61 -and $global:SettingsLayout) {
                 $p=$global:ConsoleTabs.Settings
-                $ids=[int[]]@($global:SettingsLayout.Command | Where-Object { $_ -lt 100 -and $_ -ne 10 })
+                $v=$global:SettingsViewport
+                $ids=$v.Commands.ToArray()
                 $i=[Array]::IndexOf($ids,$p.FocusCommand)
                 $reverse=$Event.KeyCode -eq 19 -or ($Event.KeyCode -eq 61 -and ($Event.MetaState -band 1))
                 if ($reverse) { $i=[Math]::Max(0,$i)-1 } else { $i++ }
                 $p.FocusCommand=$ids[($i+$ids.Length)%$ids.Length]
+                $bounds=$v.Rect[$p.FocusCommand]
+                if ($bounds[0] -lt $v.Top) { $v.Offset+=$bounds[0]-$v.Top }
+                elseif ($bounds[1] -gt $v.End) { $v.Offset+=$bounds[1]-$v.End }
                 Request-WindowDraw
             }
             elseif ($Event.KeyCode -in 23,62,66,160) { Invoke-SettingsAction $global:ConsoleTabs.Settings.FocusCommand }
@@ -899,10 +972,48 @@ Register-InputHandler -Handle {
     }
     if ($global:ConsoleBar.Tab -ne $global:ConsoleTabs.Active) { return $true }
     if ($settingsOpen) {
+        $v=$global:SettingsViewport
+        if (!$v) { return $true }
         $command = Get-SettingsHit $Event.X $Event.Y
-        if ($Event.Action -eq 0) { $global:SettingsPress = $command }
-        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1 -or $command -ne $global:SettingsPress) { $global:SettingsPress = -1 }
-        elseif ($Event.Action -eq 1 -and $command -gt 0) { Invoke-SettingsAction $command }
+        $now=[Environment]::TickCount64
+        if ($Event.Action -eq 0) {
+            $v.Speed=0.0
+            $v.Start=$v.Last=$Event.Y
+            $v.Tick=$now
+            $v.Drag=$false
+            $v.Capture=$Event.Y -ge $v.Top -and $Event.X -ge $v.Rail
+            $global:SettingsPress=$command
+        }
+        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1) {
+            $v.Speed=0.0;$v.Capture=$false;$global:SettingsPress=-1
+        }
+        elseif ($Event.Action -eq 8) {
+            $v.Speed=0.0
+            Move-SettingsViewport (-1.5*$v.Unit*$Event.VScroll)
+        }
+        elseif ($Event.Action -in 1,2) {
+            if ($v.Capture -and ($v.Drag -or [Math]::Abs($v.Start-$Event.Y) -gt 0.12*$v.Unit)) {
+                $v.Drag=$true
+                $global:SettingsPress=-1
+                $delta=$v.Last-$Event.Y
+                if ($delta) {
+                    $dt=[Math]::Max(1.0,[double]($now-$v.Tick))
+                    $v.Speed=0.4*$v.Speed+0.6*[Math]::Clamp($delta*1000.0/$dt,(-28.0*$v.Unit),(28.0*$v.Unit))
+                    $v.Last=$Event.Y;$v.Tick=$now
+                    Move-SettingsViewport $delta
+                }
+                if ($Event.Action -eq 1) {
+                    $v.Capture=$false
+                    if ($now-$v.Tick -lt 100 -and [Math]::Abs($v.Speed) -gt $v.Unit) {
+                        $v.Tick=$now
+                        Start-LooperTimer -Name SettingsCoast -Milliseconds 16
+                    }
+                    else { $v.Speed=0.0 }
+                }
+            }
+            elseif ($command -ne $global:SettingsPress) { $global:SettingsPress=-1 }
+            elseif ($Event.Action -eq 1 -and $command -gt 0) { $v.Capture=$false; Invoke-SettingsAction $command }
+        }
         return $true
     }
     $view = $global:ConsoleTabs.Active

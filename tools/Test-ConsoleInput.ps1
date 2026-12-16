@@ -13,13 +13,17 @@ function Hide-WorkspaceKeyboard {}
 function Add-CanvasText {}
 function Add-CanvasRoundRect {}
 function Add-CanvasCircle {}
+function Save-CanvasState { 1 }
+function Restore-CanvasState {}
+function Set-CanvasClip { $true }
+function Start-LooperTimer {}
 function Add-CanvasRect {}
 function Measure-CanvasText($text,$Size) { return $text.Length*$Size*0.56 }
 function Send-PwshPty($Pty,$Text) { $Pty.Log += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
     if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
         $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceSettings',
-        'global:Invoke-SettingsAction','global:Get-SettingsHit','global:Open-AppMenu','global:Show-AppMenu','global:Invoke-AppMenuInput') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
+        'global:Invoke-SettingsAction','global:Get-SettingsHit','global:Move-SettingsViewport','global:Open-AppMenu','global:Show-AppMenu','global:Invoke-AppMenuInput') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -105,6 +109,25 @@ foreach ($width in 700,1600) {
     if ($tabs.Settings.Category -ne 2 -or 12 -notin $global:SettingsLayout.Command) { throw 'Missing tab controls' }
     Key 22 0
 }
+Show-WorkspaceSettings 1 0 100 700 800 100
+$viewport=$global:SettingsViewport
+if ($viewport.Limit -le 0) { throw 'Settings shrank to fit' }
+$zoom=$tabs.Settings.Zoom
+Touch 0 640 510
+Touch 2 640 290
+Touch 1 640 290
+if ($viewport.Offset -le 0 -or $tabs.Settings.Zoom -ne $zoom) { throw 'Drag activated a setting' }
+Show-WorkspaceSettings 1 0 100 700 800 100
+if ((Get-SettingsHit 50 145) -ne 10) { throw 'Scrolled content covered navigation' }
+Move-SettingsViewport 10000
+Show-WorkspaceSettings 1 0 100 700 800 100
+if ($viewport.Offset -ne $viewport.Limit -or 13 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+foreach ($hit in $global:SettingsLayout) {
+    if ($hit.Command -lt 100 -and $hit.Command -ne 10 -and ($hit.Y -lt $viewport.Top -or $hit.B -gt $viewport.End)) { throw 'Unclipped hit region' }
+}
+# Wheel up from the bottom and clamp at the beginning.
+$null=& $inputHandler @{Type='motion';Action=8;X=600;Y=600;Pointers=1;VScroll=100}
+if ($viewport.Offset -ne 0) { throw 'Wheel scroll' }
 Show-WorkspaceSettings 1 0 100 700 800 100
 Touch 0 50 145
 Touch 1 50 145

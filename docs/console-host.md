@@ -514,7 +514,11 @@ Choose Settings or press Ctrl+comma. This graphical tab needs no terminal
 worker. Running commands continue in their own tabs.
 The last console stays open even with Settings visible. The Canvas page
 borrows PowerPad's category rail and accent marker. Narrow layouts place
-the categories above the cards. Left/Right selects a category, Tab or
+the categories above the cards. The tab scrolls vertically through all
+sections with the category navigation pinned. Drag to pan, flick to coast,
+or use the mouse wheel. The scroll limit follows the measured card extent.
+Hit regions clip to the viewport. Dragging cancels pending activation.
+Left/Right jumps to a section, Tab or
 Up/Down focuses controls and Enter or Space activates them. Back, Escape
 or the header arrow closes Settings and restores its originating tab by
 ID, even after a reorder. The separate pre-runspace presenter retains
