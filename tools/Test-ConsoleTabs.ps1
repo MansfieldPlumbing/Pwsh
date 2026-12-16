@@ -109,7 +109,25 @@ try {
         [IO.File]::WriteAllBytes($file,[byte[]]@(1,120,1,2,0))
         $reloaded.Load($file)
         if (!$reloaded.Warning -or $reloaded.Zoom -ne 130) { throw 'Invalid state partially applied' }
-        'PASS preference roundtrip and rejection of malformed state'
+        [IO.File]::WriteAllBytes($file,[byte[]]@(2,110,1,0,1,1))
+        $reloaded.Load($file)
+        if (!$reloaded.Ime -or $reloaded.Zoom -ne 110 -or $reloaded.Sound -or !$reloaded.Indicators) { throw 'v2 migration' }
+        foreach ($command in 11,12,13,22) { $reloaded.Change($command) }
+        $next = New-ConsoleTabs
+        $next.Settings.Load($file)
+        if (!$next.Settings.Compact -or !$next.Settings.Adjacent -or $next.Settings.Indicators -or
+            $next.Settings.ColorIndex -ne 2 -or $next.Settings.AccentColor -ne 0xff6ee7b7) { throw 'Card preferences' }
+        Add-ConsoleTab $next
+        $origin = $next.Active
+        Add-ConsoleTab $next
+        $next.Select($origin)
+        Add-ConsoleTab $next
+        $next.Arrange(1080,135)
+        if ($next.Active -ne $next.Items[1] -or $next.Button -ne 108) { throw 'Tab preferences ignored' }
+        [IO.File]::WriteAllBytes($file,[byte[]]@(3,180,1,1,0,1,4,0,0,0))
+        $next.Settings.Load($file)
+        if (!$next.Settings.Warning -or $next.Settings.Zoom -ne 110 -or $next.Settings.ColorIndex -ne 2) { throw 'Invalid accent partially applied' }
+        'PASS v1/v2 migration, v3 round trip, compact and adjacent tabs, atomic validation'
     }
     finally { [IO.File]::Delete($file) }
 

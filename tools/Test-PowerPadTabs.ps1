@@ -8,7 +8,7 @@ $prefsType=$pad.GetType('PowerPadSettings',$true)
 $api=& $PscPath -Mode Api
 $doc=$api.OpenDocument((Resolve-Path "$PSScriptRoot/../modules/Workspace.psm1").ProviderPath)
 $scope=$doc.Query('Declaration','TabStrip','',256)[0].Target.Parent.Parent
-$image=$api.LowerDeclarations($scope,[string[]]@('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs'))
+$image=$api.LowerDeclarations($scope,[string[]]@('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs'))
 $stripType=$image.GetType('ConsoleTabs',$true)
 $tabType=$image.GetType('WorkspaceTab',$true)
 function Compare-Strip($stage) {

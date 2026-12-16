@@ -7,7 +7,34 @@ class WorkspaceTab {
     [void] Close() {}
 }
 
+# PowerPadSettingCard's title, subtitle and operation are shared by all
+# viewports. The host owns measurement and hit regions, never preference IDs.
+class SettingCard {
+    [int] $Page
+    [int] $Command
+    [string] $Kind
+    [string] $Title
+    [string] $Subtitle
+    SettingCard([int]$Group,[int]$Id,[string]$Control,[string]$Name,[string]$Hint) {
+        $this.Page=$Group
+        $this.Command=$Id
+        $this.Kind=$Control
+        $this.Title=$Name
+        $this.Subtitle=$Hint
+    }
+}
+
 class SettingsTab : WorkspaceTab {
+    [string[]] $Pages = @('Appearance','Input','Tabs')
+    [SettingCard[]] $Cards
+    [int[]] $Accents = @(0xff60cdff,0xffb9a1ff,0xff6ee7b7,0xffffb86b)
+    [string[]] $AccentNames = @('Sky','Iris','Mint','Amber')
+    [int] $ColorIndex
+    [bool] $Compact
+    [bool] $Adjacent
+    [bool] $Indicators = $true
+    [bool] $FullPage
+    [int] $FocusCommand = -1
     [int] $Category
     [int] $Zoom = 100
     [bool] $Highlight = $true
@@ -32,6 +59,9 @@ class SettingsTab : WorkspaceTab {
         if ($Row -eq 2) { return $this.Sound }
         if ($Row -eq 3) { return $this.Haptics }
         if ($Row -eq 4) { return $this.Ime }
+        if ($Row -eq 11) { return $this.Compact }
+        if ($Row -eq 12) { return $this.Adjacent }
+        if ($Row -eq 13) { return $this.Indicators }
         return $false
     }
 
@@ -45,7 +75,19 @@ class SettingsTab : WorkspaceTab {
         return $this.LabelColor
     }
 
-    SettingsTab() { $this.Caption = 'Settings' }
+    SettingsTab() {
+        $this.Caption = 'Settings'
+        $this.Cards = [SettingCard[]]@(
+            [SettingCard]::new(0,6,'Zoom',$this.Labels[0],'Tap the value to reset'),
+            [SettingCard]::new(0,20,'Palette','Accent color','Tabs and controls'),
+            [SettingCard]::new(0,1,'Toggle',$this.Labels[1],'Color PowerShell commands'),
+            [SettingCard]::new(1,4,'Toggle',$this.Labels[4],'Compose text before sending'),
+            [SettingCard]::new(1,3,'Toggle',$this.Labels[3],'Feedback for gestures'),
+            [SettingCard]::new(1,2,'Toggle',$this.Labels[2],'Play at the end of scrollback'),
+            [SettingCard]::new(2,11,'Toggle','Compact tabs','Fit more tabs in the strip'),
+            [SettingCard]::new(2,12,'Toggle','Insert after current tab','Keep related sessions together'),
+            [SettingCard]::new(2,13,'Toggle','Activity indicators','Mark completed background jobs'))
+    }
 
     [void] Load([string] $File) {
         $this.Path = $File
@@ -53,7 +95,9 @@ class SettingsTab : WorkspaceTab {
         try {
             $bytes = [IO.File]::ReadAllBytes($File)
             $legacy = $bytes.Length -eq 5 -and $bytes[0] -eq 1
-            $current = $bytes.Length -eq 6 -and $bytes[0] -eq 2 -and $bytes[5] -le 1
+            $v3 = $bytes.Length -eq 10 -and $bytes[0] -eq 3
+            if ($v3 -and ($bytes[6] -ge $this.Accents.Length -or $bytes[7] -gt 1 -or $bytes[8] -gt 1 -or $bytes[9] -gt 1)) { throw 'Invalid workspace options' }
+            $current = ($v3 -or ($bytes.Length -eq 6 -and $bytes[0] -eq 2)) -and $bytes[5] -le 1
             if ((!$legacy -and !$current) -or $bytes[1] -lt 60 -or $bytes[1] -gt 180 -or
                 $bytes[2] -gt 1 -or $bytes[3] -gt 1 -or $bytes[4] -gt 1) { throw 'Invalid preferences' }
             $this.Zoom = $bytes[1]
@@ -61,6 +105,17 @@ class SettingsTab : WorkspaceTab {
             $this.Sound = $bytes[3]
             $this.Haptics = $bytes[4]
             $this.Ime = $current -and $bytes[5]
+            $this.ColorIndex = 0
+            $this.Compact = $false
+            $this.Adjacent = $false
+            $this.Indicators = $true
+            if ($v3) {
+                $this.ColorIndex = $bytes[6]
+                $this.Compact = $bytes[7]
+                $this.Adjacent = $bytes[8]
+                $this.Indicators = $bytes[9]
+            }
+            $this.AccentColor = $this.Accents[$this.ColorIndex]
         }
         catch { $this.Warning = 'Could not read preferences' }
     }
@@ -74,6 +129,13 @@ class SettingsTab : WorkspaceTab {
             5 { $this.Zoom = [Math]::Max(60,$this.Zoom-10) }
             6 { $this.Zoom = 100 }
             7 { $this.Zoom = [Math]::Min(180,$this.Zoom+10) }
+            11 { $this.Compact = !$this.Compact }
+            12 { $this.Adjacent = !$this.Adjacent }
+            13 { $this.Indicators = !$this.Indicators }
+            { $_ -ge 20 -and $_ -le 23 } {
+                $this.ColorIndex = $Command-20
+                $this.AccentColor = $this.Accents[$this.ColorIndex]
+            }
             default { throw [ArgumentOutOfRangeException]::new('Command') }
         }
         $this.Save()
@@ -82,7 +144,7 @@ class SettingsTab : WorkspaceTab {
     [void] Save() {
         try {
             $temp = $this.Path + '.tmp'
-            [IO.File]::WriteAllBytes($temp, [byte[]]@(2,$this.Zoom,$this.Highlight,$this.Sound,$this.Haptics,$this.Ime))
+            [IO.File]::WriteAllBytes($temp, [byte[]]@(3,$this.Zoom,$this.Highlight,$this.Sound,$this.Haptics,$this.Ime,$this.ColorIndex,$this.Compact,$this.Adjacent,$this.Indicators))
             [IO.File]::Move($temp,$this.Path,$true)
             $this.Warning = ''
         }
@@ -104,7 +166,10 @@ class TabStrip {
     [void] Add([WorkspaceTab] $Tab) {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
         $Tab.Id = $this.NextId++
-        $this.Items.Add($Tab)
+        if ($this.InsertAdjacent() -and $null -ne $this.Active) {
+            $this.Items.Insert($this.Items.IndexOf($this.Active)+1,$Tab)
+        }
+        else { $this.Items.Add($Tab) }
         $this.Select($Tab)
     }
 
@@ -124,8 +189,12 @@ class TabStrip {
         return $false
     }
 
+    [bool] InsertAdjacent() { return $false }
+    [bool] CompactTabs() { return $false }
+
     [void] Arrange([float] $Available, [float] $Height) {
         $this.Button = [Math]::Min($Height, $Available / 6.0)
+        if ($this.CompactTabs()) { $this.Button = [float]($this.Button*0.80) }
         $count = $this.Items.Count
         $slots = [int][Math]::Floor(($Available - $this.Button) / (2.9 * $this.Button))
         $this.Start = 0
@@ -251,6 +320,9 @@ class ConsoleTabs : TabStrip {
         }
         return $result.ToArray()
     }
+
+    [bool] InsertAdjacent() { return $this.Settings.Adjacent }
+    [bool] CompactTabs() { return $this.Settings.Compact }
 
     [void] OpenSettings() {
         if ($this.Items.Contains($this.Settings)) { $this.Select($this.Settings) }
@@ -518,7 +590,8 @@ class AndroidSettings {
                 if ($command -eq 20) { $panel.PresentApp() }
                 else { $panel.Show() }
             }
-            elseif ($command -eq 8 -or $command -eq 26) {
+            elseif ($command -eq 8 -or $command -eq 26 -or $command -eq 27) {
+                $panel.Workspace.Settings.FullPage = $command -eq 27
                 $panel.Workspace.SelectPixel = $command -eq 26
                 $panel.Report('WORKSPACE requested PowerShell')
                 $panel.Workspace.Pixel = $panel.App
@@ -1212,6 +1285,7 @@ class AndroidSettings {
             $titles = $this.App.Labels.Invoke()
             $this.AddRow($list,20,$titles[0],$false)
         }
+        $this.AddRow($list,27,'All settings',$false)
         $this.AddRow($list,8,'Open PowerShell',$false)
         $this.AddRow($list,9,'Close',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)

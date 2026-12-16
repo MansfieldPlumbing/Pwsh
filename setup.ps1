@@ -2938,7 +2938,7 @@ function New-PscPixelImage {
 
 function New-PscWorkspaceImages {
     param([string] $Compiler, [string] $Directory)
-    $classes = @('WorkspaceTab','SettingsTab','TabStrip','ConsoleTabs')
+    $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs')
     if ($SettingsFirst) { $classes += 'ControlDeck','PixelSession','AndroidSettings' }
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
         (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes

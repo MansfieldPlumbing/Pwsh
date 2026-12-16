@@ -13,6 +13,7 @@ function Hide-WorkspaceKeyboard {}
 function Add-CanvasText {}
 function Add-CanvasRoundRect {}
 function Add-CanvasCircle {}
+function Add-CanvasRect {}
 function Send-PwshPty($Pty,$Text) { $Pty.Log += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
     if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
@@ -64,7 +65,13 @@ Key 55 0x1000
 Arrange-Bar
 foreach ($width in 700,1600) {
     Show-WorkspaceSettings 1 0 100 $width 800 100
-    $hit=$global:SettingsLayout.Where({$_.Command -eq 9})[0]
+    foreach ($region in $global:SettingsLayout) {
+        if ($region.X -lt 0 -or $region.R -gt $width -or $region.B -gt 900) { throw 'Settings bounds' }
+        if ((Get-SettingsHit (($region.X+$region.R)/2) (($region.Y+$region.B)/2)) -ne $region.Command) { throw 'Unreachable card' }
+    }
+    Key 61 0
+    if ($tabs.Settings.FocusCommand -ne 5) { throw 'Keyboard card focus' }
+    $hit=$global:SettingsLayout.Where({$_.Command -eq 101})[0]
     Touch 0 ($hit.X+10) ($hit.Y+10)
     Touch 1 ($hit.X+10) ($hit.Y+10)
     if ($tabs.Settings.Category -ne 1) { throw 'Category activation' }
@@ -73,7 +80,10 @@ foreach ($width in 700,1600) {
     Touch 0 ($toggle.X+10) ($toggle.Y+10)
     Touch 3 ($toggle.X+10) ($toggle.Y+10)
     if (!$tabs.Settings.Haptics) { throw 'Cancelled settings tap applied' }
-    Key 21 0
+    Key 22 0
+    Show-WorkspaceSettings 1 0 100 $width 800 100
+    if ($tabs.Settings.Category -ne 2 -or 12 -notin $global:SettingsLayout.Command) { throw 'Missing tab controls' }
+    Key 22 0
 }
 Show-WorkspaceSettings 1 0 100 700 800 100
 Touch 0 50 145
