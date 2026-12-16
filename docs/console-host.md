@@ -292,6 +292,32 @@ fast path. The Windows test exercises Direct2D and checks target health
 and brushes without reading back the rendered window. Neither test
 establishes hardware 3D or compositor equivalence.
 
+### Notepad as a private Canvas tab
+
+Build a standalone script from a trusted PowerPad source checkout in PowerShell 7.7.
+
+```powershell
+$out = Join-Path $env:TEMP Notepad.canvas.ps1
+./tools/New-NotepadApp.ps1 -PowerPadPath C:/dev/codepad/PowerPad.ps1 -PscPath C:/dev/psc/PSC.ps1 -OutputPath $out
+./tools/Test-NotepadApp.ps1 -AppPath $out
+```
+
+Place that file under `$env:PWSH_USER_SCRIPTS/Apps` in the test app.
+The dropdown discovers it on next open. It ships separately from the APK.
+The generator compiles PowerPadDocument and its declaration dependencies
+with PSC, checks editing and undo, then embeds the assembly and PowerPad
+license. The Android Canvas adapter is interpreted. The editor uses
+PowerPad's piece table, line index, edit groups and PowerShell lexer.
+The menu and status bar follow the owner's Notepad.ps1 specimen.
+
+File operates in the app's private Notes folder alongside Apps. Tap to
+place the caret, drag to pan, pinch to zoom. Use Shift with arrows for
+selection. Save as accepts .txt and .ps1 names. Opening is limited to
+1 MiB UTF-8 files. Saves use LF. Edits also write plain text recovery
+drafts to Notes, including when leaving via New or Open. This prototype
+rewrites the draft on each edit and assumes monospace text. It does
+not execute the document or provide the desktop file picker.
+
 ### Planned workspace actions
 
 Opening a script keeps its source tab available. Run in tab should open
