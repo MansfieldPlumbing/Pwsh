@@ -5,6 +5,7 @@ class ConsoleTab : WorkspaceTab {
     [ConsoleModel] $Model
     [hashtable] $Session
     [string] $ProfileMarker
+    [string] $ProfileId = 'PowerShell'
     [IO.FileInfo] $Script
     [bool] Busy() { return $null -ne $this.Session.Invocation }
     [void] Close() { Close-ConsoleSession $this.Session }
@@ -65,6 +66,7 @@ function Open-PixelTab([ConsoleTabs] $Tabs) {
 }
 
 class TerminalTab : WorkspaceTab {
+    [string] $ProfileId
     [ConsoleModel] $Model
     [hashtable] $Pty
     [bool] Busy() { return !$this.Pty.Exited }
@@ -97,6 +99,7 @@ function Add-TerminalTab {
     param([ConsoleTabs] $Tabs, [string] $Name, [string[]] $ArgumentList = @())
     $tab = [TerminalTab]::new()
     $tab.Caption = $Name
+    $tab.ProfileId = "pty/$Name"
     $tab.Model = New-ConsoleModel 80 24
     $tab.Model.StartTerminal()
     $tab.Pty = Start-PwshPty -Name $Name -ArgumentList $ArgumentList -Columns 80 -Rows 24

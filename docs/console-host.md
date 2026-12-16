@@ -478,10 +478,29 @@ install:
 ## Touch tabs in the Android preview
 
 Build with `-Startup ConsoleHost -SideBySide` to install **Pwsh Preview**
-with separate app storage. Tap **+** for a clean PowerShell worker. Only
-the startup tab runs the profile automatically. Later tabs expose the same
-`$PROFILE` path. Variables, drafts, completion, history and output are local
-to each worker and editor. Files and process state are shared.
+with separate app storage. Tap **+** or press Ctrl+Shift+T to open the default
+profile. Ctrl+Shift+1 through Ctrl+Shift+9 select a launcher by its position
+in the flyout. Each PowerShell tab gets its own runspace and runs its
+profile once if present. Files and process state are shared.
+
+### Profiles and defaults
+
+In Settings, **Default profile** chooses the initial console session and the
+plus button. **Edit profile** chooses whose appearance you are changing.
+Choose Defaults to edit inherited preferences. Select a named profile and
+choose Inherit to remove an override. The ANSI colors come from
+PowerPadColorScheme.TerminalDefaults. PowerShell tokens use the independent
+PowerPad syntax palette, with truecolor SGR in the transcript. Previously
+submitted truecolor text keeps its colors. These settings affect the console,
+not the separate Notepad app. Changes persist in Profiles/appearance.txt.
+
+Create a private directory such as `$env:PWSH_USER_SCRIPTS/Profiles/Dev`
+and add a trusted Profile.ps1 there. Restart the console to discover it.
+Names allow letters, digits, spaces, underscores and hyphens up to 40
+characters. Defaults is reserved. The built-in PowerShell entry uses
+the old app files directory until a Profiles/PowerShell folder exists.
+Packaged PTY tools are separate launchers and never execute Profile.ps1.
+Use tools/Test-WorkspaceProfiles.ps1 to check startup and inheritance.
 
 Tap a tab to focus it, or tap its active title to toggle the keyboard.
 Use the chevrons when the strip overflows. The square stops a running
@@ -513,8 +532,7 @@ the flyout. The touch target must match on press and release.
 Choose Settings or press Ctrl+comma. This graphical tab needs no terminal
 worker. Running commands continue in their own tabs.
 The last console stays open even with Settings visible. The Canvas page
-borrows PowerPad's category rail and accent marker. Narrow layouts place
-the categories above the cards. The tab scrolls vertically through all
+borrows PowerPad's category rail and accent marker. Narrow layouts keep the rail and show icons only. The tab scrolls vertically through all
 sections with the category navigation pinned. Drag to pan, flick to coast,
 or use the mouse wheel. The scroll limit follows the measured card extent.
 Hit regions clip to the viewport. Dragging cancels pending activation.

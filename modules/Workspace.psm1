@@ -25,7 +25,7 @@ class SettingCard {
 }
 
 class SettingsTab : WorkspaceTab {
-    [string[]] $Pages = @('Appearance','Input','Tabs')
+    [string[]] $Pages = @('Appearance','Input','Tabs','Profiles')
     [SettingCard[]] $Cards
     [int[]] $Accents = @(0xff60cdff,0xffb9a1ff,0xff6ee7b7,0xffffb86b)
     [string[]] $AccentNames = @('Sky','Iris','Mint','Amber')
@@ -86,7 +86,11 @@ class SettingsTab : WorkspaceTab {
             [SettingCard]::new(1,2,'Toggle',$this.Labels[2],'Play at the end of scrollback'),
             [SettingCard]::new(2,11,'Toggle','Compact tabs','Fit more tabs in the strip'),
             [SettingCard]::new(2,12,'Toggle','Insert after current tab','Keep related sessions together'),
-            [SettingCard]::new(2,13,'Toggle','Activity indicators','Mark completed background jobs'))
+            [SettingCard]::new(2,13,'Toggle','Activity indicators','Mark completed background jobs'),
+            [SettingCard]::new(3,30,'Choice','Default profile','New tab and startup'),
+            [SettingCard]::new(3,31,'Choice','Edit profile','Defaults apply to all'),
+            [SettingCard]::new(3,32,'Choice','Color scheme','Terminal palette'),
+            [SettingCard]::new(3,33,'Choice','Syntax theme','PowerShell tokens'))
     }
 
     [void] Load([string] $File) {

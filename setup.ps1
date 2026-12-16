@@ -7792,6 +7792,7 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
+    $files.Add((Join-Path $root 'modules/WorkspaceProfiles.psm1'))
     if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     if ($NativeExecutable) { $files.Add((Join-Path $root 'modules/ConsoleNative.psm1')) }

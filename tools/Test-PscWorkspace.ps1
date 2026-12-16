@@ -116,7 +116,7 @@ if ($workspace.GetType().Assembly -ne $assembly -or $workspace.Items.Count -or
     $workspace.Settings.Path -ne (Join-Path $PSScriptRoot 'workspace.prefs')) { throw 'Startup state' }
 & (Join-Path $PSScriptRoot "tools/$Suite")
 '@ | Set-Content -LiteralPath $runner
-    foreach ($suite in 'Test-ConsoleTabs.ps1','Test-ConsoleInput.ps1','Test-ConsolePty.ps1','Test-ConsoleTerminal.ps1') {
+    foreach ($suite in 'Test-ConsoleTabs.ps1','Test-ConsoleInput.ps1','Test-WorkspaceProfiles.ps1','Test-ConsolePty.ps1','Test-ConsoleTerminal.ps1') {
         Copy-Item (Join-Path $PSScriptRoot $suite) $tools.FullName
         & (Get-Process -Id $PID).Path -NoProfile -File $runner $suite
         if ($LASTEXITCODE) { throw "Compiled workspace failed $suite" }

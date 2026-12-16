@@ -51,12 +51,61 @@ if ([IO.File]::Exists($nativeModule)) {
     catch { $nativeError = $_.Exception.Message; $sessionOptions = @{} }
 }
 $global:ConsoleOptions = $sessionOptions
-function global:Open-ConsoleTab {
-    Add-ConsoleTab $global:ConsoleTabs $global:ConsoleOptions $global:PROFILE
-    $global:ConsoleTabs.Active.Model.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
+Import-Module ([IO.Path]::Combine($PSScriptRoot,'WorkspaceProfiles.psm1'))
+$files = [IO.Path]::TrimEndingDirectorySeparator([AppContext]::BaseDirectory)
+$global:WorkspaceScript = [IO.FileInfo]::new([IO.Path]::Combine($PSScriptRoot,'Workspace.ps1'))
+$legacy = [IO.Path]::Combine($files,'Profile.ps1')
+foreach ($f in [IO.Directory]::GetFiles($files)) {
+    if ([IO.Path]::GetFileName($f) -eq 'Profile.ps1') { $legacy=$f; break }
 }
-Open-ConsoleTab
-if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
+$global:Profiles=Get-WorkspaceProfiles $env:PWSH_USER_SCRIPTS $legacy $global:WorkspaceTools
+$global:PROFILE=$global:Profiles.Shells['PowerShell'].Path
+function global:Open-ConsoleTab([string]$Id) {
+    if (!$Id) { $Id=$global:Profiles.Default }
+    $profileEntry=$global:Profiles.Shells[$Id]
+    if (!$profileEntry) { throw 'Unavailable profile' }
+    if ($profileEntry.Tool) {
+        Add-TerminalTab $global:ConsoleTabs $profileEntry.Tool
+        Start-LooperTimer -Name Terminal -Milliseconds 25
+        return
+    }
+    $path=$profileEntry.Path
+    Add-ConsoleTab $global:ConsoleTabs $global:ConsoleOptions $path
+    $tab=$global:ConsoleTabs.Active
+    $tab.ProfileId=$Id
+    if ($Id -ne 'PowerShell') { $tab.Caption=$profileEntry.Name }
+    $tab.Model.Write('Output', "PowerShell $($PSVersionTable.PSVersion) on Android`n")
+    $dir=[IO.Path]::GetDirectoryName($path)
+    $marker=[IO.Path]::Combine($dir,'.profile-running')
+    if ([IO.FileInfo]::new($path).LinkTarget -or [IO.DirectoryInfo]::new($dir).LinkTarget) {
+        $tab.Model.Write('Warning',"Skipped linked profile.`n")
+        return
+    }
+    if ([IO.File]::Exists($marker)) {
+        foreach ($other in $global:ConsoleTabs.Items) {
+            if ($other.ProfileMarker -eq $marker) { $marker=$null;break }
+        }
+        if ($marker) {
+            [IO.File]::Delete($marker)
+            $tab.Model.Write('Warning',"Previous profile startup was interrupted. Skipped this time. Run: . `$PROFILE`n")
+            return
+        }
+    }
+    if ([IO.File]::Exists($path)) {
+        try {
+            if ($marker) { [IO.File]::WriteAllText($marker,'') }
+            Start-ConsoleSubmission $tab.Session -ProfilePath $path -Width $tab.Model.GetCols()
+            $tab.ProfileMarker=$marker
+            $tab.Model.SetPrompt('Running profile> ')
+            Start-LooperTimer -Name Command -Milliseconds 40
+        }
+        catch {
+            if ($marker) { [IO.File]::Delete($marker) }
+            $tab.Model.Write('Error',"$($_.Exception.Message)`n")
+        }
+    }
+}
+
 function global:Update-TabFocus($Previous,$Current) {
     if ($Previous -eq $Current) { return }
     if ($Previous.App) { $Previous.App.Since=0; Stop-LooperTimer -Name Canvas }
@@ -77,6 +126,7 @@ function global:Update-TabFocus($Previous,$Current) {
 
 function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string] $Tool, $Target, [int] $Gap) {
     $global:SettingsPress = -1
+    $global:ConsoleTabs.Settings.Category=0
     $global:SettingsViewport=$null
     $previous = $global:ConsoleTabs.Active
     $global:TabPress = $null
@@ -87,7 +137,7 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
     $global:G.LastTapTicks = 0L
     try {
         switch ($Action) {
-            0 { Open-ConsoleTab }
+            0 { Open-ConsoleTab $Tool }
             5 {
                 Add-ConsoleTab $global:ConsoleTabs $global:ConsoleOptions $global:PROFILE -Script $Script
                 Start-LooperTimer -Name Command -Milliseconds 40
@@ -133,8 +183,8 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $font = $global:TabFont
     $cards = $p.Cards
     $wide = $Width -ge 12*$Button
-    $u = [Math]::Min([double]$Button,$Width/8.2)
-    $clipTop = $Top + $(if ($wide) { 1.12*$u } else { 2.17*$u })
+    $u = [Math]::Min([double]$Button,$Width/9.55)
+    $clipTop = $Top+1.12*$u
     $clipEnd = $Top+$Height
     $v=$global:SettingsViewport
     if (!$v) { $v=@{Offset=0.0};$global:SettingsViewport=$v }
@@ -145,10 +195,22 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
         $v.Anchors+=$extent
         $extent+=$u*(1.20+1.42*@($cards | Where-Object Page -eq $group).Count)
         if (!$group) { $extent+=1.65*$u }
+        if ($group -eq 3) { $extent+=(3.7+$options.Count)*$u }
     }
     $v.Limit=[Math]::Max(0.0,$extent+0.6*$u-($clipEnd-$clipTop))
     $v.Offset=[Math]::Clamp([double]$v.Offset,0.0,$v.Limit)
     $v.Commands=[Collections.Generic.List[int]]::new()
+    $v.Choices=@{}
+    $options=@()
+    if ($v.Expanded) {
+        $options=switch ($v.Expanded) {
+            30 { $global:Profiles.Shells.Keys }
+            31 { 'Defaults';$global:Profiles.Shells.Keys }
+            32 { 'Inherit';$global:Profiles.Schemes.Keys }
+            33 { 'Inherit';$global:Profiles.Syntax.Keys }
+        }
+        $options=@($options)
+    }
     $v.Rect=@{}
     $body=$false
     $widthUsed = [Math]::Min([double]$Width,17.5*$u)
@@ -173,24 +235,24 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     Add-CanvasText $Canvas '←' ($x+0.1*$u) ($Top+0.75*$u) (0.5*$u) $fg -Typeface $font
     & $addHit $x $Top ($x+$u) ($Top+$u) 10
     Add-CanvasText $Canvas 'Settings' ($x+1.02*$u) ($Top+0.76*$u) (0.51*$u) $fg -Typeface $font
-    $navWidth = if ($wide) { 3.6*$u } else { ($right-$x)/$p.Pages.Length }
+    $navWidth = if ($wide) { 4*$u } else { 1.06*$u }
+    $icons=@('◐','⌨','▤','◎')
+    Add-CanvasRect $Canvas ($x-0.2*$u) $clipTop ($x+$navWidth) $clipEnd 0xff292929
     $y=$Top+1.12*$u
     for ($i=0;$i -lt $p.Pages.Length;$i++) {
-        $nx=if ($wide) { $x } else { $x+$navWidth*$i }
-        $ny=if ($wide) { $y+$i*$u } else { $y }
+        $nx=$x
+        $ny=$y+$i*$u
         $nr=$nx+$navWidth-0.05*$u
         if ($p.Category -eq $i) {
             Add-CanvasRoundRect $Canvas $nx $ny $nr ($ny+0.9*$u) (0.12*$u) 0xff393939
             Add-CanvasRoundRect $Canvas $nx ($ny+0.22*$u) ($nx+0.065*$u) ($ny+0.68*$u) (0.032*$u) $accent
         }
-        Add-CanvasText $Canvas $p.Pages[$i] ($nx+0.21*$u) ($ny+0.56*$u) (0.315*$u) $fg -Typeface $font
+        Add-CanvasText $Canvas $icons[$i] ($nx+0.26*$u) ($ny+0.61*$u) (0.42*$u) $fg -Typeface $font
+        if ($wide) { Add-CanvasText $Canvas $p.Pages[$i] ($nx+1.05*$u) ($ny+0.56*$u) (0.315*$u) $fg -Typeface $font }
         & $addHit $nx $ny $nr ($ny+0.9*$u) (100+$i)
     }
-    if ($wide) {
-        $x+=4.02*$u
-        $v.Rail=$x
-    }
-    else { $v.Rail=$Left }
+    $x+=$navWidth+0.25*$u
+    $v.Rail=$x
     $body=$true
     $saved=Save-CanvasState $Canvas
     try {
@@ -237,6 +299,19 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
                     & $addHit $a $y ($a+0.87*$u) $bottom (20+$i)
                 }
             }
+            'Choice' {
+                $id=$card.Command
+                $key=@('Default','Edit','Schemes','Syntax')[$id-30]
+                $state=$global:Profiles
+                $label=if ($id -lt 32) { $state[$key] } else { Get-ProfileChoice $state $state.Edit $key }
+                $label=$label -replace '^pty/',''
+                $a=$right-3.91*$u
+                Add-CanvasRoundRect $Canvas $a ($y+0.22*$u) ($right-0.15*$u) ($bottom-0.22*$u) (0.11*$u) 0xff424242
+                $fs=[Math]::Min(0.29,5.3/[Math]::Max(1,$label.Length))*$u
+                Add-CanvasText $Canvas $label ($a+0.14*$u) ($y+0.76*$u) $fs $fg -Typeface $font
+                Add-CanvasText $Canvas '⌄' ($right-0.6*$u) ($y+0.73*$u) (0.31*$u) $hint -Typeface $font
+                & $addHit $x $y $right $bottom $id
+            }
             'Toggle' {
                 $id=$card.Command
                 $cx=if ($p.Enabled($id)) { $right-0.53*$u } else { $right-1.01*$u }
@@ -246,6 +321,34 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
             }
         }
         $y+=1.42*$u
+        if ($v.Expanded -eq $card.Command) {
+            for ($k=0;$k -lt $options.Count;$k++) {
+                $op=200+$k
+                $v.Choices[$op]=@{Key=$key;Value=$options[$k]}
+                $display=$options[$k] -replace '^pty/',''
+                if ($display -eq 'Inherit' -and $state.Edit -eq 'Defaults') { $display='Reset to built-in' }
+                Add-CanvasRect $Canvas $x $y $right ($y+0.97*$u) 0xff393939
+                Add-CanvasText $Canvas $display ($x+0.36*$u) ($y+0.62*$u) (0.31*$u) $fg -Typeface $font
+                & $addHit $x $y $right ($y+$u) $op
+                $y+=$u
+            }
+        }
+    }
+    if ($group -eq 3) {
+        $scheme=$state.Schemes[(Get-ProfileChoice $state $state.Edit Schemes)]
+        $syntax=$state.Syntax[(Get-ProfileChoice $state $state.Edit Syntax)]
+        Add-CanvasRoundRect $Canvas $x $y $right ($y+3.5*$u) (0.12*$u) (0xff000000 -bor $scheme[1])
+        Add-CanvasText $Canvas 'PS>' ($x+0.3*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $scheme[0])
+        Add-CanvasText $Canvas 'return' ($x+1.18*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[5])
+        Add-CanvasText $Canvas '42' ($x+2.7*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[3])
+        Add-CanvasText $Canvas '# PowerShell' ($x+3.4*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[0])
+        $sw=($right-$x-0.6*$u)/8
+        for ($k=0;$k -lt 16;$k++) {
+            $a=$x+0.3*$u+($k%8)*$sw
+            $b=$y+(1.1+0.71*[int]($k -ge 8))*$u
+            Add-CanvasRect $Canvas $a $b ($a+$sw-2) ($b+0.66*$u) (0xff000000 -bor $scheme[$k+4])
+        }
+        $y+=3.7*$u
     }
     }
     if ($p.Warning) { Add-CanvasText $Canvas $p.Warning $x ($y+0.3*$u) (0.25*$u) $hint -Typeface $font }
@@ -284,8 +387,22 @@ function global:Get-SettingsHit([float] $X,[float] $Y) {
 function global:Invoke-SettingsAction([int] $Command) {
     $prefs = $global:ConsoleTabs.Settings
     $global:SettingsPress = -1
+    $v=$global:SettingsViewport
     if ($Command -eq 10) { Switch-ConsoleTab 2; return }
+    if ($Command -in 30..33) {
+        $v.Expanded=if ($v.Expanded -eq $Command) {0} else {$Command}
+        $v.Offset=$v.Anchors[3]+1.42*$v.Unit*($Command-30)
+    }
+    elseif ($Command -ge 200 -and $v.Choices.ContainsKey($Command)) {
+        $choice=$v.Choices[$Command]
+        try { Set-ProfileChoice $global:Profiles $choice.Key $choice.Value; $prefs.Warning='' }
+        catch { $prefs.Warning='Could not save profile' }
+        $prefs.FocusCommand=$v.Expanded
+        $v.Expanded=0
+        $v.Offset=$v.Anchors[3]
+    }
     if ($Command -ge 100 -and $Command -lt 100+$prefs.Pages.Length) {
+        $v.Expanded=0
         $prefs.Category = $Command-100
         $v=$global:SettingsViewport
         $v.Offset=[Math]::Min([double]$v.Anchors[$prefs.Category],$v.Limit)
@@ -307,12 +424,14 @@ function global:Open-AppMenu {
     # PowerPadMenuRow and Paint-MenuRows. Keep the target with the action,
     # independent of sort order, pagination and the displayed caption.
     $new=[Collections.Generic.List[object]]::new()
-    $new.Add(@{Text='PowerShell';Action=0;Shortcut='Ctrl+Shift+T'})
+    $number=0
+    foreach ($id in $global:Profiles.Shells.Keys) {
+        $number++
+        $shortcut=if ($number -le 9) { "Ctrl+Shift+$number" } else { '' }
+        $new.Add(@{Text=$global:Profiles.Shells[$id].Name;Action=0;Data=$id;Shortcut=$shortcut;Checked=($id -eq $global:Profiles.Default)})
+    }
     $new.Add(@{Text='Settings';Action=4;Shortcut='Ctrl+,'})
     $new.Add(@{Text='Workspace';Action=5;Data=$global:WorkspaceScript;Shortcut='Script'})
-    foreach ($tool in $global:WorkspaceTools) {
-        if ($tool) { $new.Add(@{Text=$tool;Action=6;Data=$tool;Shortcut='Terminal'}) }
-    }
     if ($tabs.Pixel) { $new.Add(@{Text=$tabs.Pixel.Labels.Invoke()[0];Action=9;Shortcut='App'}) }
     foreach ($file in ($tabs.Apps($env:PWSH_USER_SCRIPTS) | Sort-Object Name)) {
         $canvas=$file.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal)
@@ -422,6 +541,7 @@ function global:Invoke-AppMenuInput($Event) {
     if ($index -ge 0 -and $index -lt $items.Count) {
         $entry=$items[$index]
         switch ($entry.Action) {
+            0 { Switch-ConsoleTab 0 -Tool $entry.Data }
             5 { Switch-ConsoleTab 5 -Script $entry.Data }
             6 { Switch-ConsoleTab 6 -Tool $entry.Data }
             7 { Switch-ConsoleTab 7 -Target $entry.Data }
@@ -444,7 +564,10 @@ Register-WindowDrawHandler {
     $bar = $tabs.BarHeight
     $gridTop = $tabs.ContentTop
     $settingsOpen = $tabs.Active -eq $tabs.Settings
-    $background = if ($settingsOpen) { 0x202020 } else { 0x0c0c0c }
+    $id=$tabs.Active.ProfileId
+    $scheme=$global:Profiles.Schemes[(Get-ProfileChoice $global:Profiles $id Schemes)]
+    $syntax=$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $id Syntax)]
+    $background = if ($settingsOpen) { 0x202020 } elseif ($id) { $scheme[1] } else { 0x0c0c0c }
     Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor $background)
     $gear = $tabs.MenuWidth
     $gearLeft = $inset.Left+$areaW-$gear
@@ -555,14 +678,16 @@ Register-WindowDrawHandler {
     # The grid always fits the visible area: whole cells only, nothing off the surface, no scroll bars.
     $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
     $m = $global:ConsoleTabs.Active.Model
+    Set-ConsoleScheme $scheme
+    $m.SelectionColor=$scheme[3]
     if ($m.GetCols() -ne $cols -or $m.GetRows() -ne $rows) { $m.Resize($cols, $rows) }   # reflow
     if ($tabs.Active.Pty) {
         $pty = $tabs.Active.Pty
         if ($pty.Columns -ne $cols -or $pty.Rows -ne $rows) { Resize-PwshPty $pty $cols $rows }
     }
-    elseif ($tabs.Settings.Highlight) { $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText())) } else { $m.SetEditorColors($null) }   # the prompt line, highlighted by SMA's tokens
+    elseif ($tabs.Settings.Highlight) { $m.SetEditorColors((Get-ConsoleHighlight $m.GetEditorText() $syntax)) } else { $m.SetEditorColors($null) }   # the prompt line, highlighted by SMA's tokens
     $frame = New-ConsoleFrame $m
-    [void]$m.Compose($frame)
+    $cursor=$m.Compose($frame)
     $cw = [float]$cell.Width; $ch = [float]$cell.Height
     foreach ($op in (Compare-ConsoleFrame -Previous $null -Next $frame -Columns $m.GetCols() -Rows $m.GetRows())) {
         $x = [float]($inset.Left + $op.Col * $cw); $y = [float]($gridTop + $op.Row * $ch)
@@ -572,6 +697,11 @@ Register-WindowDrawHandler {
         elseif ($op.Text.Trim().Length -gt 0) {
             Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
         }
+    }
+    if ($cursor.Visible) {
+        $cx=$inset.Left+$cursor.Col*$cw
+        $cy=$gridTop+$cursor.Row*$ch
+        Add-CanvasRect $Canvas $cx $cy ($cx+[Math]::Max(2.0,$cw/9.0)) ($cy+$ch) (ConvertTo-CanvasColor $scheme[2])
     }
     # The progress row: the first row whose first cell has palette background 11.
     $progressRow = -1
@@ -673,7 +803,8 @@ function global:Invoke-ConsoleCommand {
     if ($global:ConsoleTabs.Active.Session.Invocation) { return }
     $m = $global:ConsoleTabs.Active.Model
     $cmd = $m.Submit()
-    $echo = if ($global:ConsoleTabs.Settings.Highlight) { Format-ConsoleHighlight $cmd } else { $cmd }
+    $syntax=$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $global:ConsoleTabs.Active.ProfileId Syntax)]
+    $echo = if ($global:ConsoleTabs.Settings.Highlight) { Format-ConsoleHighlight $cmd $syntax } else { $cmd }
     $m.Write('Output', "PS> $echo`n")
     if ($cmd.Trim().Length -gt 0) {
         try {
@@ -801,7 +932,10 @@ Register-InputHandler -Handle {
         if ($global:ConsoleKeyLog) { Write-AndroidLog ("KEY action {0} code {1} unicode {2} meta {3}" -f $Event.Action, $Event.KeyCode, $Event.Unicode, $Event.MetaState) }
         if ($settingsOpen -and $global:SettingsViewport) { $global:SettingsViewport.Speed=0.0 }
         if ($settingsOpen -and $Event.KeyCode -eq 4) {
-            if ($Event.Action -eq 1) { Switch-ConsoleTab 2 }
+            if ($Event.Action -eq 1) {
+                if ($global:SettingsViewport.Expanded) { Invoke-SettingsAction $global:SettingsViewport.Expanded }
+                else { Switch-ConsoleTab 2 }
+            }
             return $true
         }
         if ($global:TabPress -and $Event.KeyCode -in 4,111) {
@@ -829,6 +963,11 @@ Register-InputHandler -Handle {
             if ($Event.KeyCode -eq 55) { Switch-ConsoleTab 4; return $true }
             $shift = $Event.MetaState -band 1
             if ($Event.KeyCode -eq 61) { Switch-ConsoleTab (1 - 2*$shift); return $true }
+            if ($shift -and $Event.KeyCode -in 8..16) {
+                $index=$Event.KeyCode-8
+                $keys=@($global:Profiles.Shells.Keys)
+                if ($index -lt $keys.Count) { Switch-ConsoleTab 0 -Tool $keys[$index];return $true }
+            }
             if ($shift -and $Event.KeyCode -eq 48) { Switch-ConsoleTab 0; return $true }
             if ($shift -and $Event.KeyCode -eq 51) { Switch-ConsoleTab 2; return $true }
         }
@@ -1180,36 +1319,13 @@ Register-InputHandler -Handle {
 }
 Write-AndroidLog 'CONSOLE handler registered'
 
-# The user's profile, inside the console session. Profile.ps1 is found in the
-# app's files directory with the same case-insensitive match the host uses.
-$files = [IO.Path]::TrimEndingDirectorySeparator([AppContext]::BaseDirectory)
-$global:WorkspaceScript = [IO.FileInfo]::new([IO.Path]::Combine($PSScriptRoot,'Workspace.ps1'))
-$global:PROFILE = [IO.Path]::Combine($files, 'Profile.ps1')
-foreach ($f in [IO.Directory]::GetFiles($files)) {
-    if ([string]::Equals([IO.Path]::GetFileName($f), 'Profile.ps1', [StringComparison]::OrdinalIgnoreCase)) { $global:PROFILE = $f; break }
+# Start after registering the command and PTY timers.
+try { Open-ConsoleTab }
+catch {
+    Open-ConsoleTab 'PowerShell'
+    $global:ConsoleTabs.Active.Model.Write('Warning',"Default profile unavailable.`n")
 }
-$marker = [IO.Path]::Combine($files, '.profile-running')
-$global:ConsoleTabs.Active.Session.ProfilePath = $global:PROFILE
-$global:ConsoleTabs.Active.ProfileMarker = $null
-if ([IO.File]::Exists($marker)) {
-    [IO.File]::Delete($marker)
-    $global:ConsoleTabs.Active.Model.Write('Warning', "The previous start ended while $([IO.Path]::GetFileName($global:PROFILE)) was running, so this start skipped it. Fix it, then run: . `$PROFILE`n")
-    Write-AndroidLog 'CONSOLE profile skipped after an unfinished start'
-}
-elseif ([IO.File]::Exists($global:PROFILE)) {
-    [IO.File]::WriteAllText($marker, '')
-    try {
-        Start-ConsoleSubmission $global:ConsoleTabs.Active.Session -ProfilePath $global:PROFILE -Width $global:ConsoleTabs.Active.Model.GetCols()
-        $global:ConsoleTabs.Active.ProfileMarker = $marker
-        $global:ConsoleTabs.Active.Model.SetPrompt('Running profile> ')
-        Start-LooperTimer -Name Command -Milliseconds 40
-    }
-    catch {
-        [IO.File]::Delete($marker)
-        $global:ConsoleTabs.Active.Model.Write('Error', "$($_.InvocationInfo.PositionMessage)`n$($_.Exception.Message)`n")
-        Write-AndroidLog "CONSOLE profile failed: $($_.Exception.GetType().FullName)"
-    }
-}
+if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
 if ($global:ConsoleTabs.Pixel) {
     $shellTab = $global:ConsoleTabs.Active
     Open-PixelTab $global:ConsoleTabs

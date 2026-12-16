@@ -32,6 +32,8 @@ class ConsoleStyle {
 
 class ConsoleCells {
     static [int] $Words = 3
+    static [int] $DefaultForeground = 0xcccccc
+    static [int] $DefaultBackground = 0x0c0c0c
     static [int[]] $Palette = [ConsoleCells]::BuildPalette()
 
     static [int[]] BuildPalette() {
@@ -64,7 +66,7 @@ class ConsoleCells {
         $frame[$b + 2] = [ConsoleCells]::ColorWord($s.Bg, $s.BgMode)
     }
     static [int] Resolve([int] $value, [int] $mode, [bool] $isForeground) {
-        if ($mode -eq 0) { if ($isForeground) { return 0xcccccc } else { return 0x0c0c0c } }
+        if ($mode -eq 0) { if ($isForeground) { return [ConsoleCells]::DefaultForeground } else { return [ConsoleCells]::DefaultBackground } }
         if ($mode -eq 1) { return [ConsoleCells]::Palette[$value -band 0xff] }
         return $value -band 0xffffff
     }
@@ -759,6 +761,7 @@ class ConsoleModel {
     hidden [System.Collections.Generic.List[int]] $Editor = [System.Collections.Generic.List[int]]::new()
     hidden [int] $Caret = 0
     hidden [string] $Composition = ''
+    [int] $SelectionColor = -1
     hidden [int[]] $EditorColors = $null   # palette index per editor scalar, -1 for the default
     hidden [System.Collections.Generic.List[string]] $History = [System.Collections.Generic.List[string]]::new()
     hidden [int] $HistoryIndex = -1
@@ -985,7 +988,13 @@ class ConsoleModel {
             for ($x = 0; $x -lt $nc; $x++) {
                 if ($null -ne $rowCells -and $x -lt $rowCells.Length) {
                     $c = $rowCells[$x]; $st = $c.Style
-                    if ($null -ne $this.SelA -and $meta[$li][0] -eq 0 -and $this.IsSelected($meta[$li][1], $meta[$li][2], $meta[$li][3] + $x)) { $st = $st.Clone(); $st.Attrs = $st.Attrs -bxor 8 }
+                    if ($null -ne $this.SelA -and $meta[$li][0] -eq 0 -and $this.IsSelected($meta[$li][1], $meta[$li][2], $meta[$li][3] + $x)) { $st = $st.Clone()
+                        if ($this.SelectionColor -lt 0) { $st.Attrs = $st.Attrs -bxor 8 }
+                        else {
+                            $st.BgMode=2; $st.Bg=$this.SelectionColor
+                            $st.FgMode=2; $st.Fg=([ConsoleCells]::DefaultBackground)
+                            $st.Attrs=$st.Attrs -band (-bnot 8)
+                        } }
                     [ConsoleCells]::Put($target, $y * $nc + $x, $c.Scalar, $c.Width, $st)
                 }
                 else { [ConsoleCells]::Put($target, $y * $nc + $x, 0, 1, $d) }
@@ -1055,7 +1064,9 @@ class ConsoleModel {
     hidden [void] AddEditorCells([System.Collections.Generic.List[ConsoleCell]] $line, [int] $from, [int] $to) {
         for ($i = $from; $i -lt $to; $i++) {
             $st = [ConsoleModel]::Default
-            if ($null -ne $this.EditorColors -and $i -lt $this.EditorColors.Length -and $this.EditorColors[$i] -ge 0) { $st = [ConsoleStyle]::new($this.EditorColors[$i], 1, 0, 0, 0) }
+            if ($null -ne $this.EditorColors -and $i -lt $this.EditorColors.Length -and $this.EditorColors[$i] -ge 0) { $v=$this.EditorColors[$i]
+                if ($v -ge 0x1000000) { $st=[ConsoleStyle]::new(($v -band 0xffffff),2,0,0,0) }
+                else { $st=[ConsoleStyle]::new($v,1,0,0,0) } }
             $this.AddCells($line, [int[]]@($this.Editor[$i]), $st)
         }
     }
@@ -1238,9 +1249,16 @@ function Get-ConsoleTokenClass([System.Management.Automation.Language.Token] $To
     return $null
 }
 
+function Set-ConsoleScheme([int[]]$Colors) {
+    [ConsoleCells]::DefaultForeground=$Colors[0]
+    [ConsoleCells]::DefaultBackground=$Colors[1]
+    [Array]::Copy($Colors,4,[ConsoleCells]::Palette,0,16)
+}
+
 function Get-ConsoleHighlight {
     <# A palette index per Unicode scalar of $Text (-1 for the default color), from SMA's tokens. #>
-    param([AllowEmptyString()][string] $Text)
+    param([AllowEmptyString()][string] $Text,[int[]]$Syntax)
+    $roles=@{Comment=0;Parameter=1;String=2;Number=3;Variable=4;Keyword=5;Command=6;Type=6;Member=4;Operator=1}
     $tokens = $null; $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
     $byChar = [int[]]::new($Text.Length); [Array]::Fill($byChar, -1)
@@ -1248,6 +1266,7 @@ function Get-ConsoleHighlight {
         $class = Get-ConsoleTokenClass $t
         if ($null -eq $class) { continue }
         $c = $script:HighlightPalette[$class]
+        if ($Syntax) { $c=0x1000000 -bor $Syntax[$roles[$class]] }
         for ($i = $t.Extent.StartOffset; $i -lt [Math]::Min($t.Extent.EndOffset, $Text.Length); $i++) { $byChar[$i] = $c }
     }
     # UTF-16 offsets to scalar indexes: a surrogate pair is one scalar.
@@ -1258,12 +1277,12 @@ function Get-ConsoleHighlight {
 
 function Format-ConsoleHighlight {
     <# $Text with SGR foreground colors for its tokens, for writing into the transcript. #>
-    param([AllowEmptyString()][string] $Text)
-    $colors = Get-ConsoleHighlight $Text
+    param([AllowEmptyString()][string] $Text,[int[]]$Syntax)
+    $colors = Get-ConsoleHighlight $Text $Syntax
     $sb = [System.Text.StringBuilder]::new(); $current = -1; $i = 0
     foreach ($rune in $Text.EnumerateRunes()) {
         $c = $colors[$i++]
-        if ($c -ne $current) { if ($c -lt 0) { [void]$sb.Append("`e[39m") } else { [void]$sb.Append("`e[38;5;${c}m") }; $current = $c }
+        if ($c -ne $current) { if ($c -lt 0) { [void]$sb.Append("`e[39m") } elseif ($Syntax) { [void]$sb.Append(("`e[38;2;{0};{1};{2}m" -f (($c -shr 16) -band 255),(($c -shr 8) -band 255),($c -band 255))) } else { [void]$sb.Append("`e[38;5;${c}m") }; $current = $c }
         [void]$sb.Append($rune.ToString())
     }
     if ($current -ge 0) { [void]$sb.Append("`e[39m") }
@@ -1317,5 +1336,5 @@ function Get-ConsoleFrameRingSize { param([Parameter(Mandatory)][int] $Columns, 
 function Get-ConsoleCellWidth { param([Parameter(Mandatory)][int] $Scalar) [ConsoleWidth]::Of($Scalar) }
 function Resolve-ConsoleColor { param([int] $Value, [int] $Mode, [switch] $Foreground) [ConsoleCells]::Resolve($Value, $Mode, $Foreground.IsPresent) }
 
-Export-ModuleMember -Function New-ConsoleModel, New-ConsoleFrame, Compare-ConsoleFrame, New-ConsoleFrameRing,
+Export-ModuleMember -Function Set-ConsoleScheme,New-ConsoleModel, New-ConsoleFrame, Compare-ConsoleFrame, New-ConsoleFrameRing,
     Get-ConsoleFrameRingSize, Get-ConsoleCellWidth, Resolve-ConsoleColor, Get-ConsoleHighlight, Format-ConsoleHighlight, Invoke-ConsoleCompletion

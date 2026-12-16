@@ -48,6 +48,9 @@ $b=$tabs.Active
 Arrange-Bar
 $global:ConsoleLayout=@{Left=0;Top=100;Width=700;Height=850;Unit=100}
 $global:WorkspaceTools=@('codex','pwsh-stdio','test','more','extra')
+Import-Module "$PSScriptRoot/../modules/WorkspaceProfiles.psm1"
+$profileDir=[IO.Directory]::CreateTempSubdirectory('profile-input-')
+$global:Profiles=Get-WorkspaceProfiles $profileDir.FullName 'legacy' $global:WorkspaceTools
 Key 44 0x1001
 Show-AppMenu 1
 if (!$global:AppMenu.Paged) { throw 'Missing pagination' }
@@ -108,7 +111,15 @@ foreach ($width in 700,1600) {
     Show-WorkspaceSettings 1 0 100 $width 800 100
     if ($tabs.Settings.Category -ne 2 -or 12 -notin $global:SettingsLayout.Command) { throw 'Missing tab controls' }
     Key 22 0
+    Show-WorkspaceSettings 1 0 100 $width 800 100
+    Invoke-SettingsAction 32
+    Show-WorkspaceSettings 1 0 100 $width 800 100
+    if ($global:SettingsViewport.Choices.Count -ne 17) { throw 'Palette options' }
+    Invoke-SettingsAction 201
+    if ((Get-ProfileChoice $global:Profiles PowerShell Schemes) -ne 'Dimidium') { throw 'Default scheme' }
+    Key 22 0
 }
+$profileDir.Delete($true)
 Show-WorkspaceSettings 1 0 100 700 800 100
 $viewport=$global:SettingsViewport
 if ($viewport.Limit -le 0) { throw 'Settings shrank to fit' }
@@ -121,7 +132,7 @@ Show-WorkspaceSettings 1 0 100 700 800 100
 if ((Get-SettingsHit 50 145) -ne 10) { throw 'Scrolled content covered navigation' }
 Move-SettingsViewport 10000
 Show-WorkspaceSettings 1 0 100 700 800 100
-if ($viewport.Offset -ne $viewport.Limit -or 13 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+if ($viewport.Offset -ne $viewport.Limit -or 33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
 foreach ($hit in $global:SettingsLayout) {
     if ($hit.Command -lt 100 -and $hit.Command -ne 10 -and ($hit.Y -lt $viewport.Top -or $hit.B -gt $viewport.End)) { throw 'Unclipped hit region' }
 }
