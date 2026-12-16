@@ -4,7 +4,7 @@
 
 **PowerShell is the entrance. PSC should acquire enough of its own semantics to produce an independently executable, reflective successor.** Keep ordinary PS1 useful throughout. The first product proof is opening a script in PowerPad, inspecting what it requires, running it in a tab or fullscreen, and exporting a supported application without editing the host.
 
-**Next decision** — How should a resolved unit retain its relationships across a project revision? Start with the two-file witness below. Decide the lifetime of the reference, the meaning of a stale reference and what callers can observe before choosing storage or API syntax. No implementation was authorized by this design review.
+**Next decision** — What does a consumer retain when a producer publishes a successor? Start with the two-file witness below. Specify what stays inspectable, what remains usable and when storage can be reclaimed. Check the same rules against a shared arena before choosing storage or API syntax. This is a design review only.
 
 Read the [ten object model decisions](psc-object-model.md) and [session contract](session-contract.md) for the underlying invariants. This record adds the integration decisions and evidence. Treat “recipe” and “PSC kernel” as working terms. No new repository, binary format, global registry or parallel type system is implied.
 
@@ -45,6 +45,25 @@ At PSC `b2ac11b0cef9f10df2df971b622e234488bc6634`, Linux and Windows reproduced 
 Preserve the broad search. Exact traversal must return the correct endpoint in all four cases and never cross files. Path labels alone cannot preserve identity for subsequent navigation. A string overload could fix the counts while leaving callers responsible for reconstructing references.
 
 **Proposed next design test.** Retain A, edit only B, then replace A with a same-named declaration. Compare a reference pinned to a project snapshot with an explicitly re-resolved reference. Decide whether old evidence remains inspectable, when execution is allowed and how unsupported, ambiguous, stale and empty outcomes differ. Test release of one interest while another remains active. No handle width or index structure is settled.
+
+## Local authority and shared commitments
+
+Producer and consumer are roles in a relationship. Caller and callee still describe a call. A call graph alone cannot tell us who owns the result, how long it stays available or which consumers can publish derivatives.
+
+The [DirectPort D3D12 multiplexer](https://github.com/MansfieldPlumbing/DirectPort/blob/2323b878116c4f951a2a8395a5db1e7d51fbaedb/legacy/Examples/DirectPortMultiplexerD3D12.cpp) consumes published textures, retains private copies, composites them and publishes through the same producer contract. Downstream consumers need no special knowledge of the composition. A producer fence signals readiness. It alone cannot prove all consumers have finished reading.
+
+An arena governs its own layout within its grants and quotas. It may reorganize private storage while honoring outstanding references, pins and active uses. Coordination belongs where commitments intersect.
+
+| Relationship | Required guarantee |
+|---|---|
+| Discovery, capacity and utilization | Stale observations may inform planning. Revalidate at admission. |
+| Independent retention or permitted copy | Releasing one interest leaves other valid interests intact. Record whether a consumer holds a borrow or an independent copy. |
+| Exclusive transfer or successor selection | Commit the change atomically for the affected binding. Never silently retarget an old reference. |
+| Revocation and physical reuse | Deny further access through the revoked relationship. Establish that active uses have ended before recycling storage. |
+
+The “red phone” is a design question. Where cancellation, release or failure reporting must make progress under load, specify that guarantee and test it with a full data path. A dedicated reverse pipe for every relationship remains unjustified.
+
+**Second witness.** A publishes an extent. B borrows it. C takes an authorized independent copy. A publishes a successor while B stalls. A stale capacity display cannot authorize another allocation. Verify that B cannot accidentally address the successor, C retains its copy and the original storage stays protected until safe release. A WinDirStat-style observer should count each physical allocation once, show the interests retaining it and distinguish committed bytes from bytes actually reclaimable.
 
 ## What the measurements changed
 
