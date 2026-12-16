@@ -503,17 +503,30 @@ enable DEC private mode 1004 receive focus-out and focus-in sequences
 when the selected tab changes. This covers tab focus within the workspace.
 
 The strip uses Canvas coordinates and system text independent of terminal
-zoom. Choose Settings from the dropdown beside **+** or press `Ctrl+,`.
-This graphical tab has
-no terminal model or worker. Running commands continue in their own tabs.
+zoom. Open the flyout beside **+** or press Ctrl+Shift+P. **New tab** lists
+PowerShell, Settings, Workspace, the packaged tools and private apps.
+**Open tabs** switches directly to a live session. Its rows carry object
+references so tabs with matching names remain distinct. Left/Right or Tab
+switches groups. Up/Down moves focus and Enter activates. Escape dismisses
+the flyout. The touch target must match on press and release.
+
+Choose Settings or press Ctrl+comma. This graphical tab needs no terminal
+worker. Running commands continue in their own tabs.
 The last console stays open even with Settings visible. The Canvas page
 borrows PowerPad's category rail and accent marker. Narrow layouts place
-the categories above the cards. Arrow keys select a category. Back, Escape
+the categories above the cards. Left/Right selects a category, Tab or
+Up/Down focuses controls and Enter or Space activates them. Back, Escape
 or the header arrow closes Settings and restores its originating tab by
 ID, even after a reorder. The separate pre-runspace presenter retains
 its original layout and shares the persisted preferences.
 
-A blue dot marks an inactive tab when its command ends, including
+Appearance previews the prompt, text scale and syntax colors. Pick an
+accent for the strip and controls. Input groups composition, vibration
+and sound. Tabs controls compact sizing, insertion next to the active
+tab and completion dots. All settings on the startup screen opens this
+full Canvas page and loads PowerShell.
+
+An accent dot marks an inactive tab when its command ends, including
 cancellation or failure. For hidden tabs the corresponding overflow
 arrow shows the dot. Focusing the tab clears it. This signal lasts
 within the activity and requests no Android permissions.
@@ -523,6 +536,25 @@ Text size adjusts the shared console scale. Tap the percentage to restore
 and newly submitted commands. Scroll boundary audio and touch vibration
 are independent. Changes are saved in the app's private workspace.prefs
 file. A warning appears if persistence fails.
+
+### Extending the workspace UI
+
+Use PowerPadSettingCard, Paint-Settings, PowerPadMenuRow and Paint-MenuRows
+in PowerPad.ps1 as the upstream references. The PSC-lowered SettingCard
+records in modules/Workspace.psm1 carry page, command, control type, title
+and subtitle. Keep preference IDs stable. Wire a toggle into Enabled and
+Change, its consuming behavior and the versioned preference reader/writer.
+The current 10-byte v3 file extends the v2 fields with accent index,
+compact layout, adjacent insertion and activity indicators. Invalid records
+are rejected before applying any field. Exercise older versions in
+tools/Test-ConsoleTabs.ps1.
+
+Show-WorkspaceSettings creates hit regions from the same coordinates it
+paints. Add a new control kind there only when existing ones cannot express
+the interaction. Open-AppMenu binds each row to its action and data.
+Show-AppMenu and Invoke-AppMenuInput share the active group and paging state.
+Test-ConsoleInput.ps1 runs the actual Android handler with host substitutes.
+Test-PscWorkspace.ps1 runs it again against the packaged assemblies.
 
 ### Script apps
 

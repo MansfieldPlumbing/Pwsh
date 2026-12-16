@@ -199,6 +199,9 @@ class TabStrip {
         $slots = [int][Math]::Floor(($Available - $this.Button) / (2.9 * $this.Button))
         $this.Start = 0
         if ($count -gt $slots) {
+            # Reserve room for two titles and the three navigation buttons.
+            # PowerPad keeps the selected title visible as the strip overflows.
+            $this.Button = [float][Math]::Min([double]$this.Button,$Available/7.91)
             $this.Start = $this.Button
             $slots = [Math]::Max(1, [int][Math]::Floor(($Available - 3*$this.Button) / (2.45*$this.Button)))
         }

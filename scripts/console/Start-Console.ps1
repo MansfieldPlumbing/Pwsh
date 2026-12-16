@@ -244,51 +244,135 @@ function global:Invoke-SettingsAction([int] $Command) {
 
 function global:Open-AppMenu {
     Stop-LooperTimer
-    $global:G.Mode = 'done'
-    $global:G.LastTapTicks = 0L
-    $apps = $global:ConsoleTabs.Apps($env:PWSH_USER_SCRIPTS)
-    $files = @($global:WorkspaceTools | Where-Object { $_ }) + $apps
-    if ($global:ConsoleTabs.Pixel) { $files = @($global:ConsoleTabs.Pixel) + $files }
-    $global:AppMenu = @{ Files=$files; First=0; Press=-2 }
+    $global:G.Mode='done'
+    $global:G.LastTapTicks=0L
+    $tabs=$global:ConsoleTabs
+    # PowerPadMenuRow and Paint-MenuRows. Keep the target with the action,
+    # independent of sort order, pagination and the displayed caption.
+    $new=[Collections.Generic.List[object]]::new()
+    $new.Add(@{Text='PowerShell';Action=0;Shortcut='Ctrl+Shift+T'})
+    $new.Add(@{Text='Settings';Action=4;Shortcut='Ctrl+,'})
+    $new.Add(@{Text='Workspace';Action=5;Data=$global:WorkspaceScript;Shortcut='Script'})
+    foreach ($tool in $global:WorkspaceTools) {
+        if ($tool) { $new.Add(@{Text=$tool;Action=6;Data=$tool;Shortcut='Terminal'}) }
+    }
+    if ($tabs.Pixel) { $new.Add(@{Text=$tabs.Pixel.Labels.Invoke()[0];Action=9;Shortcut='App'}) }
+    foreach ($file in ($tabs.Apps($env:PWSH_USER_SCRIPTS) | Sort-Object Name)) {
+        $canvas=$file.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal)
+        $caption=if ($canvas) { $file.Name.Substring(0,$file.Name.Length-11) } else { $file.BaseName }
+        $kind=if ($canvas) { 'App' } else { 'Script' }
+        $new.Add(@{Text=$caption;Action=5;Data=$file;Shortcut=$kind})
+    }
+    $open=[Collections.Generic.List[object]]::new()
+    foreach ($tab in $tabs.Items) {
+        $open.Add(@{Text=$tab.Caption;Action=7;Data=$tab;Checked=($tab -eq $tabs.Active)})
+    }
+    $global:AppMenu=@{New=$new;Open=$open;Section=0;First=0;Focus=-1;Press=-2}
     Request-WindowDraw
 }
 
 function global:Show-AppMenu($Canvas) {
-    $menu = $global:AppMenu
-    if (!$menu) { return }
-    $layout = $global:ConsoleLayout
-    $u = [Math]::Min([double]$layout.Unit, $layout.Height/5.5)
-    $right = $layout.Left+$layout.Width-0.10*$u
-    $left = [Math]::Max($layout.Left+0.1*$u,$right-5.6*$u)
-    $top = $layout.Top+0.06*$u
-    $labels = [Collections.Generic.List[string]]::new()
-    $labels.Add('PowerShell')
-    $labels.Add('Settings')
-    $labels.Add('Workspace.ps1')
-    $limit = [int][Math]::Floor($layout.Height/$u-0.12)-3
-    $menu.Paged = $menu.Files.Count -gt $limit
-    if ($menu.Paged) { $limit-- }
-    $menu.Count = [Math]::Min($limit,$menu.Files.Count-$menu.First)
-    for ($i=0; $i -lt $menu.Count; $i++) {
-        $item = $menu.Files[$menu.First+$i]
-        if ($item -eq $global:ConsoleTabs.Pixel) { $labels.Add($item.Labels.Invoke()[0]) }
-        elseif ($item -is [string]) { $labels.Add("Terminal / $item") }
-        else { $labels.Add("Apps / $($item.Name)") }
+    $m=$global:AppMenu
+    if (!$m) { return }
+    $layout=$global:ConsoleLayout
+    $prefs=$global:ConsoleTabs.Settings
+    $u=[Math]::Min([double]$layout.Unit,$layout.Height/5.5)
+    $r=$layout.Left+$layout.Width-0.12*$u
+    $x=[Math]::Max($layout.Left+0.12*$u,$r-6.9*$u)
+    $y=$layout.Top+0.08*$u
+    $items=$m.New
+    if ($m.Section) { $items=$m.Open }
+    $capacity=[int][Math]::Floor($layout.Height/$u-1.35)
+    $paged=$items.Count -gt $capacity
+    if ($paged) { $capacity-- }
+    $m.Capacity=$capacity
+    if ($m.Focus -ge 0) { $m.First=$m.Focus-($m.Focus%$capacity) }
+    $count=[Math]::Min($capacity,$items.Count-$m.First)
+    $m.Left=$x;$m.Right=$r;$m.Top=$y;$m.Unit=$u;$m.Count=$count;$m.Paged=$paged
+    $bottom=$y+(1.16+$count+[int]$paged)*$u
+    Add-CanvasRoundRect $Canvas $x $y $r $bottom (0.17*$u) 0xff505050
+    Add-CanvasRoundRect $Canvas ($x+2) ($y+2) ($r-2) ($bottom-2) (0.17*$u) 0xff292929
+    $font=$global:TabFont
+    for ($i=0;$i -lt 2;$i++) {
+        $a=$x+$i*($r-$x)/2
+        $title=if ($i) { "Open tabs ($($m.Open.Count))" } else { 'New tab' }
+        Add-CanvasText $Canvas $title ($a+0.29*$u) ($y+0.63*$u) (0.34*$u) $prefs.LabelColor -Typeface $font
+        if ($i -eq $m.Section) {
+            Add-CanvasRoundRect $Canvas ($a+0.26*$u) ($y+0.91*$u) ($a+($r-$x)/2-0.26*$u) ($y+0.97*$u) (0.03*$u) $prefs.AccentColor
+        }
     }
-    if ($menu.Paged) { $labels.Add('More apps   ›') }
-    $menu.Left = $left; $menu.Right = $right; $menu.Top = $top; $menu.Unit = $u; $menu.Rows = $labels.Count
-    $bottom = $top+$labels.Count*$u
-    Add-CanvasRoundRect $Canvas $left $top $right $bottom (0.14*$u) -Color (ConvertTo-CanvasColor 0x545454)
-    Add-CanvasRoundRect $Canvas ($left+2) ($top+2) ($right-2) ($bottom-2) (0.14*$u) -Color (ConvertTo-CanvasColor 0x292929)
-    for ($i=0; $i -lt $labels.Count; $i++) {
-        $y = $top+$u*$i
-        if ($i -eq 2) { Add-CanvasRect $Canvas ($left+4) $y ($right-4) ($y+2) -Color (ConvertTo-CanvasColor 0x505050) }
-        $fs = 0.30*$u
-        $label = $labels[$i]
-        $advance = Measure-CanvasText $label -Size $fs -Typeface $global:TabFont
-        if ($advance -gt $right-$left-0.5*$u) { $fs *= ($right-$left-0.5*$u)/$advance }
-        Add-CanvasText $Canvas $label -X ($left+0.25*$u) -Y ($y+0.61*$u) -Size $fs -Color (ConvertTo-CanvasColor 0xf5f5f5) -Typeface $global:TabFont
+    for ($i=0;$i -lt $count+[int]$paged;$i++) {
+        $row=if ($i -eq $count) { @{Text='More…';Shortcut='›'} } else { $items[$m.First+$i] }
+        $top=$y+($i+1)*$u
+        $hint=$row.Shortcut
+        if ($row.Action -eq 7) {
+            $hint=if ($row.Checked) {'Current'} elseif ($row.Data.Busy()) {'Running'} elseif ($prefs.Indicators -and $row.Data.Attention) {'Done'} else {''}
+        }
+        if ($row.Checked -or $i+$m.First -eq $m.Focus -or $m.Press -eq $i) {
+            Add-CanvasRoundRect $Canvas ($x+0.09*$u) ($top+0.05*$u) ($r-0.09*$u) ($top+0.97*$u) (0.11*$u) 0xff414141
+        }
+        if ($row.Checked) {
+            Add-CanvasRoundRect $Canvas ($x+0.1*$u) ($top+0.27*$u) ($x+0.17*$u) ($top+0.76*$u) (0.035*$u) $prefs.AccentColor
+        }
+        $end=$r-0.3*$u
+        if ($hint) {
+            $end-=Measure-CanvasText $hint -Size (0.263*$u) -Typeface $font
+            Add-CanvasText $Canvas $hint $end ($top+0.61*$u) (0.263*$u) $prefs.HintColor -Typeface $font
+        }
+        $size=0.334*$u
+        $advance=Measure-CanvasText $row.Text -Size $size -Typeface $font
+        if ($advance -gt $end-$x-0.6*$u) { $size*=($end-$x-0.6*$u)/$advance }
+        Add-CanvasText $Canvas $row.Text ($x+0.32*$u) ($top+0.63*$u) $size $prefs.LabelColor -Typeface $font
     }
+}
+
+function global:Invoke-AppMenuInput($Event) {
+    $m=$global:AppMenu
+    if (!$m.Unit) { return $true }
+    $items=$m.New
+    if ($m.Section) { $items=$m.Open }
+    $index=-1
+    if ($Event.Type -eq 'key') {
+        if ($Event.KeyCode -in 3,24,25,26,164) { return $false }
+        if ($Event.Action -ne 0) { return $true }
+        switch ($Event.KeyCode) {
+            { $_ -in 4,111 } { $global:AppMenu=$null }
+            { $_ -in 21,22,61 } { $m.Section=1-$m.Section;$m.Focus=-1;$m.First=0 }
+            { $_ -in 19,20 } {
+                $i=if ($_ -eq 19) { [Math]::Max(0,$m.Focus)-1 } else { $m.Focus+1 }
+                $m.Focus=($i+$items.Count)%$items.Count
+            }
+            { $_ -in 23,66,160 } { $index=$m.Focus }
+        }
+    }
+    else {
+        $slot=[int][Math]::Floor(($Event.Y-$m.Top)/$m.Unit)-1
+        if ($Event.X -lt $m.Left -or $Event.X -ge $m.Right -or $slot -lt -1 -or $slot -ge $m.Count+[int]$m.Paged) { $slot=-3 }
+        elseif ($slot -eq -1 -and $Event.X -ge ($m.Left+$m.Right)/2) { $slot=-4 }
+        if ($Event.Action -eq 3 -or $Event.Pointers -gt 1) { $m.Press=-2 }
+        elseif ($Event.Action -eq 0) { $m.Press=$slot }
+        elseif ($Event.Action -eq 1) {
+            $press=$m.Press;$m.Press=-2
+            if ($press -eq $slot) {
+                if ($slot -eq -3) { $global:AppMenu=$null }
+                elseif ($slot -lt 0) { $m.Section=[int]($slot -eq -4);$m.First=0;$m.Focus=-1 }
+                elseif ($slot -eq $m.Count) { $m.First=($m.First+$m.Count)%$items.Count;$m.Focus=-1 }
+                else { $index=$m.First+$slot }
+            }
+        }
+        else { return $true }
+    }
+    if ($index -ge 0 -and $index -lt $items.Count) {
+        $entry=$items[$index]
+        switch ($entry.Action) {
+            5 { Switch-ConsoleTab 5 -Script $entry.Data }
+            6 { Switch-ConsoleTab 6 -Tool $entry.Data }
+            7 { Switch-ConsoleTab 7 -Target $entry.Data }
+            default { Switch-ConsoleTab $entry.Action }
+        }
+    }
+    else { Request-WindowDraw }
+    return $true
 }
 
 Register-WindowDrawHandler {
@@ -641,41 +725,7 @@ $global:G.LastTapTicks = 0L; $global:G.LastTapX = 0.0; $global:G.LastTapY = 0.0;
 Register-InputHandler -Handle {
     param($Event)
     $g = $global:G; $l = $global:ConsoleLayout
-    $menu = $global:AppMenu
-    if ($menu) {
-        if ($Event.Type -eq 'key') {
-            if ($Event.KeyCode -in 3,24,25,26,164) { return $false }
-            if ($Event.Action -eq 1) { $global:AppMenu = $null; Request-WindowDraw }
-            return $true
-        }
-        if (!$menu.Unit) { return $true }
-        $row = [int][Math]::Floor(($Event.Y-$menu.Top)/$menu.Unit)
-        if ($Event.X -lt $menu.Left -or $Event.X -ge $menu.Right -or $row -ge $menu.Rows) { $row = -1 }
-        if ($Event.Action -eq 0) { $menu.Press = $row }
-        elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1) { $menu.Press = -1 }
-        elseif ($Event.Action -eq 1) {
-            if ($menu.Press -eq -2) { $menu.Press = -1; return $true }
-            $global:AppMenu = $null
-            if ($row -ge 0 -and $row -eq $menu.Press) {
-                if ($row -eq 0) { Switch-ConsoleTab 0 }
-                elseif ($row -eq 1) { Switch-ConsoleTab 4 }
-                elseif ($row -eq 2) { Switch-ConsoleTab 5 $global:WorkspaceScript }
-                elseif ($row -lt 3+$menu.Count) {
-                    $item = $menu.Files[$menu.First+$row-3]
-                    if ($item -eq $global:ConsoleTabs.Pixel) { Switch-ConsoleTab 9 }
-                    elseif ($item -is [string]) { Switch-ConsoleTab 6 -Tool $item }
-                    else { Switch-ConsoleTab 5 $item }
-                }
-                else {
-                    $menu.First = ($menu.First+$menu.Count) % $menu.Files.Count
-                    $menu.Press = -1
-                    $global:AppMenu = $menu
-                }
-            }
-            Request-WindowDraw
-        }
-        return $true
-    }
+    if ($global:AppMenu) { return Invoke-AppMenuInput $Event }
     $settingsOpen = $global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings
     if (!$settingsOpen) { $m = $global:ConsoleTabs.Active.Model }
     # --- keys (hardware keyboard, or the soft keyboard's key events) ---
@@ -706,6 +756,7 @@ Register-InputHandler -Handle {
                 else { Switch-ConsoleTab $step }
                 return $true
             }
+            if (($Event.MetaState -band 1) -and $Event.KeyCode -eq 44) { Open-AppMenu; return $true }
             if ($Event.KeyCode -eq 55) { Switch-ConsoleTab 4; return $true }
             $shift = $Event.MetaState -band 1
             if ($Event.KeyCode -eq 61) { Switch-ConsoleTab (1 - 2*$shift); return $true }

@@ -70,6 +70,9 @@ try {
     if (!$tabs.HasAttention(0,$tabs.First) -or $tabs.HasAttention($tabs.First,3)) { throw 'Overflow attention' }
     if ($tabs.First -ne 1 -or $tabs.Visible -ne 2 -or $tabs.Hit(135) -ne $b -or
         $tabs.Hit(810) -or $tabs.Hit(134) -or $tabs.Hit(809) -ne $tabs.Active) { throw 'Touch bounds' }
+    $tabs.Arrange(945,135)
+    if ($tabs.Visible -lt 2 -or !$tabs.Hit($tabs.Start+1) -or
+        $tabs.Hit($tabs.Start+2*$tabs.Width-1) -ne $tabs.Active) { throw 'Portrait overflow concealed neighbors' }
     $tabs.Arrange(2412,135)
     if ($tabs.First -or $tabs.Hit(1) -ne $a -or $tabs.Visible -ne 3) { throw 'Landscape layout' }
     'PASS direct touch, overflow, exclusive edges and rotation'

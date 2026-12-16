@@ -14,11 +14,12 @@ function Add-CanvasText {}
 function Add-CanvasRoundRect {}
 function Add-CanvasCircle {}
 function Add-CanvasRect {}
+function Measure-CanvasText($text,$Size) { return $text.Length*$Size*0.56 }
 function Send-PwshPty($Pty,$Text) { $Pty.Log += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
     if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
         $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceSettings',
-        'global:Invoke-SettingsAction','global:Get-SettingsHit') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
+        'global:Invoke-SettingsAction','global:Get-SettingsHit','global:Open-AppMenu','global:Show-AppMenu','global:Invoke-AppMenuInput') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -40,6 +41,25 @@ Add-ConsoleTab $tabs
 $a=$tabs.Active
 Add-ConsoleTab $tabs
 $b=$tabs.Active
+Arrange-Bar
+$global:ConsoleLayout=@{Left=0;Top=100;Width=700;Height=850;Unit=100}
+$global:WorkspaceTools=@('codex','pwsh-stdio','test','more','extra')
+Key 44 0x1001
+Show-AppMenu 1
+if (!$global:AppMenu.Paged) { throw 'Missing pagination' }
+Touch 0 500 150
+Touch 1 500 150
+Show-AppMenu 1
+if ($global:AppMenu.Section -ne 1) { throw 'Open tabs header missed' }
+Touch 0 180 250
+Touch 3 180 250
+Touch 1 180 250
+if ($tabs.Active -ne $b) { throw 'Cancelled selection' }
+Key 20 0
+Show-AppMenu 1
+Key 66 0
+if ($tabs.Active -ne $a -or $global:AppMenu) { throw 'Open tabs selection failed' }
+$tabs.Select($b)
 Arrange-Bar
 Touch 0 60
 Touch 2 800
