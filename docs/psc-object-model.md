@@ -1,0 +1,46 @@
+# PSC object model decisions for Pwsh
+
+This record preserves the agreed design. It describes the target, not a claim of implementation. PSC's ScriptType (STS) remains the semantic authority. “Recipe” is a working name. The examples below define observable behavior without prescribing syntax, a handle layout or an ABI.
+
+## Ten decisions
+
+1. Definitions are first-class objects. Identity, revision, definition, instance, contract, representation, realization and operational reference remain distinct.
+2. Compositions are first-class objects. The same rules apply recursively. A composition can acquire capabilities its constituents lack separately. Functions, state and relationships can compose without authoring a new class for every combination. Existing PowerShell classes remain valid source.
+3. Relationships carry meaning, including authority, retention, ordering and succession. Objects may participate in several compositions independently. Structural compatibility does not establish behavior or permission.
+4. A recipe is an inert description of a composition. An instruction directs an operation. Reading a recipe cannot run it. Reproduction requires fixed constituent revisions and declared external requirements. A recipe with floating constraints can resolve differently later.
+5. STS governs contracts, compatibility, binding and reflection. Resolve names at discovery boundaries and preserve typed relationships afterward. Human names, strings as data and external formats remain legitimate.
+6. HandleTable supplies operational references. HandleCollector accounts for interests and coordinates safe reclamation. Ordinary values may remain in registers or inline storage. The same primitives can serve memory arenas, executable code, devices and other resources with different release requirements.
+7. Realizations preserve the applicable observable semantics. A composition may mix interpreted, managed and native operations where contract, state, error, ordering and ownership semantics survive the boundary.
+8. Reflection survives compilation. A native artifact must provide access through handles to the STS descriptions of its definitions, contracts and realizations. Preserve sufficient metadata and bindings to reopen it independently of the original compiler process. An address or export name alone cannot supply that information.
+9. Enumeration exposes applicability and lowering eligibility from actual binding and target constraints. Distinguish eligible, blocked and unknown, with evidence and unmet requirements. Inspection cannot implicitly run user code, acquire privileges or start a build. Eligibility and verified execution are separate results.
+10. PSC is subject to these same rules. It should expose its own composition, dependencies and remaining self-hosting blockers. The long-term bootstrap target requires no ILC, NativeAOT or C intermediary.
+
+## References, succession and memory
+
+A packed value at an entry point is one representation of a reference. No fixed width, index/generation split (including 32/32), global table, counter lifetime or universal generation scheme follows from it. A provider must establish the scope and validity of a reference and reject stale references even across reuse, wrap or provider replacement. A caller cannot infer identity, authority or lineage by decoding the front door.
+
+Distinguish three questions.
+
+- **Reference validity.** Does this reference still resolve for this participant and operation?
+- **Revision.** Which definition or state does the relationship select?
+- **Succession.** Which interests, resources, state and obligations may continue under a successor, and on whose authority?
+
+A successor may acquire a new interest in retained state, accept an explicit transfer or branch from a permitted snapshot. Preserve the intended distinction. A predecessor's stale reference never becomes valid merely because a successor exists. Existing users may hold an older realization while new bindings select its successor. Revocation must still be respected.
+
+An arena can grow by acquiring a further extent through another handle. A memory view should answer who retains what, how much is physically allocated, how much is shared and what releasing one interest would actually free. Count shared storage once in physical totals. Do not assume contiguous growth or that a handle is the allocation.
+
+Revocation denies further use through the revoked relationship. It cannot retract a raw address already in use or prove a wedged worker has stopped. Quarantine outstanding work where necessary. Physical reuse requires evidence that borrowers, native calls and device operations can no longer touch the storage. A collector needs explicit answers for cycles, outstanding borrows and abandoned work before claiming general managed-memory equivalence.
+
+## Acceptance examples
+
+1. Enumerate a recipe with one unresolved platform dependency. Report the blocked constituent and independent eligible ones. Observe no application initialization, execution or build.
+2. Reopen a native artifact in a fresh process without source, the originating handles, SMA or the original managed assembly. Acquire fresh references, inspect the STS member contract, bind it and invoke it on compatible hardware. Compare behavior against the source. See [the native reflection milestone](console-host.md).
+3. Replace a code realization during a call. A new caller reaches the successor. The old caller completes against the old revision if permitted. Reclaim only after the final active use is safe. Exercise reference reuse with a deliberately small test space and prove stale references never alias a new occupant.
+4. Share an arena extent between two participants, acquire another extent, revoke one relationship and verify the independent interest remains valid. Simulate a stalled borrower and confirm the storage cannot be recycled prematurely.
+5. Reattach a presenter after host recreation. Acquire a new attachment and reject obsolete input. The session generation in the [presenter contract](session-contract.md) is scoped to execution continuity and prescribes no HandleTable encoding.
+
+## Evidence and limits
+
+Subsystem revision 2c8dd80454a46db0174fe5d6cf5cec4e64e1d9fb provides relevant prior art under src/runspace/Vom. HandleAllocator.cs demonstrates one local slot encoding. Slot.cs separates switching code from draining existing callers. Ps.cs distinguishes cooperative cancellation, interruption and quarantine. These precedents do not certify PSC's implementation.
+
+Cryptographic use remains a separate research question. Fragmentation, allocation timing and reference churn have no assumed entropy credit. Treating any such signal as an entropy source requires independent characterization and validation under an explicit threat model.

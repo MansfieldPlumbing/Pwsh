@@ -1,6 +1,6 @@
 # Session and presenter contract v0.1
 
-Proposed integration boundary for Pwsh, PowerPad and Android. This is a design target. Existing ConsoleTab.Close and TerminalTab.Close in modules/ConsoleSession.psm1 still dispose the underlying execution resources directly. Move those responsibilities to the registry before attaching multiple presenters.
+Proposed integration boundary for Pwsh, PowerPad and Android. The [PSC object model decisions](psc-object-model.md) govern reference validity and succession. This registry is local to the workspace. This is a design target. Existing ConsoleTab.Close and TerminalTab.Close in modules/ConsoleSession.psm1 still dispose the underlying execution resources directly. Move those responsibilities to the registry before attaching multiple presenters.
 
 ## Evidence and decisions
 
