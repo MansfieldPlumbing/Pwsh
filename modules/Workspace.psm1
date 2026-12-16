@@ -193,6 +193,10 @@ class TabStrip {
 }
 
 class ConsoleTabs : TabStrip {
+    # Optional typed PixelSession from the pre-runspace presenter. Kept
+    # opaque here so the plain console build can omit the graphics types.
+    [object] $Pixel
+    [bool] $SelectPixel
     [SettingsTab] $Settings = [SettingsTab]::new()
 
     # The host lays out one pixel surface. A terminal chooses its own cell
@@ -444,6 +448,13 @@ class AndroidSettings {
     }
 
     [void] Begin([IntPtr] $NativeActivity,[object] $Initial) {
+        # A new activity can attach before Android destroys the old one.
+        # Revoke the prior presenter while its UI thread still owns the refs.
+        $previous = [AndroidSettings]::Current
+        if ($null -ne $previous) {
+            [AndroidSettings]::Current = $null
+            $previous.Dismiss()
+        }
         $this.Activity = $NativeActivity
         $this.Env = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,16)
         $this.Peer = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,24)
@@ -507,8 +518,10 @@ class AndroidSettings {
                 if ($command -eq 20) { $panel.PresentApp() }
                 else { $panel.Show() }
             }
-            elseif ($command -eq 8) {
+            elseif ($command -eq 8 -or $command -eq 26) {
+                $panel.Workspace.SelectPixel = $command -eq 26
                 $panel.Report('WORKSPACE requested PowerShell')
+                $panel.Workspace.Pixel = $panel.App
                 $panel.Dismiss()
                 $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($panel.Activity)
                 [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
@@ -919,6 +932,7 @@ class AndroidSettings {
         elseif ($labels.Length -gt 1) {
             $this.AddRow($list,25,'Show controls',$false)
         }
+        $this.AddRow($list,26,'Open in tab',$false)
         $this.AddRow($list,21,'Workspace',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
         $this.Set($dialogRef,'setContentView','(Landroid/view/View;)V',$scroll)

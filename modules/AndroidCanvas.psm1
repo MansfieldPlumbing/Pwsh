@@ -554,6 +554,65 @@ function Clear-Canvas {
     Invoke-JavaCall $script:Jni.CallVoidMethodA $Canvas $script:K.DrawColor @($Color)
 }
 
+# Port the retained bitmap from pwsh-source/AndroidCanvas and the pixel
+# presenter's ARGB transfer. A tab owns these refs only while attached.
+function Remove-CanvasPixels($Buffer) {
+    foreach ($field in 'Colors','Bitmap') {
+        if ($Buffer[$field] -and $Buffer[$field] -ne [IntPtr]::Zero) {
+            $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv,$Buffer[$field])
+            $Buffer[$field]=[IntPtr]::Zero
+        }
+    }
+}
+
+function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[int] $Side,[float] $Scale) {
+    if ($Side -le 0 -or $Side -gt 2048 -or $Pixels.Length -ne $Side*$Side -or $Scale -le 0) { throw 'Invalid pixel surface' }
+    $j=$script:Jni
+    $envRef=$script:JniEnv
+    if (!$Buffer['Bitmap'] -or $Buffer.Bitmap -eq [IntPtr]::Zero) {
+        $type=$configType=$config=$bitmap=$array=$canvasType=[IntPtr]::Zero
+        try {
+            $type=Get-JavaClass 'android/graphics/Bitmap'
+            $canvasType=Get-JavaClass 'android/graphics/Canvas'
+            $configType=Get-JavaClass 'android/graphics/Bitmap$Config'
+            $field=Get-JavaField $configType 'ARGB_8888' 'Landroid/graphics/Bitmap$Config;' -Static
+            $config=$j.GetStaticObjectField.Invoke($envRef,$configType,$field)
+            Assert-NoJavaException 'ARGB_8888'
+            $create=Get-JavaMethod $type 'createBitmap' '(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;' -Static
+            $bitmap=Invoke-JavaCall $j.CallStaticObjectMethodA $type $create @($Side,$Side,$config)
+            Invoke-JavaCall $j.CallVoidMethodA $bitmap (Get-JavaMethod $type 'setDensity' '(I)V') @([int]0)
+            $newArray=Get-JniFunction NewIntArray ([IntPtr]) @([int])
+            $array=$newArray.Invoke($envRef,$Pixels.Length)
+            Assert-NoJavaException 'NewIntArray'
+            $Buffer.Copy=Get-JniFunction SetIntArrayRegion ([void]) @([IntPtr],[int],[int],[IntPtr])
+            $Buffer.Update=Get-JavaMethod $type 'setPixels' '([IIIIIII)V'
+            $Buffer.Draw=Get-JavaMethod $canvasType 'drawBitmap' '(Landroid/graphics/Bitmap;FFLandroid/graphics/Paint;)V'
+            $Buffer.Scale=Get-JavaMethod $canvasType 'scale' '(FF)V'
+            $Buffer.Side=$Side
+            $Buffer.Colors=$j.NewGlobalRef.Invoke($envRef,$array)
+            Assert-NoJavaException 'Retain colors'
+            $Buffer.Bitmap=$j.NewGlobalRef.Invoke($envRef,$bitmap)
+            Assert-NoJavaException 'Retain bitmap'
+            if ($Buffer.Bitmap -eq [IntPtr]::Zero -or $Buffer.Colors -eq [IntPtr]::Zero) { throw 'Missing pixel buffers' }
+        }
+        catch { Remove-CanvasPixels $Buffer; throw }
+        finally {
+            foreach ($local in $config,$bitmap,$array) { Remove-JavaLocalRef $local }
+            foreach ($class in $type,$configType,$canvasType) {
+                if ($class -ne [IntPtr]::Zero) { $j.DeleteGlobalRef.Invoke($envRef,$class) }
+            }
+        }
+    }
+    if ($Side -ne $Buffer.Side) { throw 'Detach before resizing the logical frame' }
+    $pin=[Runtime.InteropServices.GCHandle]::Alloc($Pixels,[Runtime.InteropServices.GCHandleType]::Pinned)
+    try { $Buffer.Copy.Invoke($envRef,$Buffer.Colors,0,$Pixels.Length,$pin.AddrOfPinnedObject()) }
+    finally { $pin.Free() }
+    Assert-NoJavaException 'Copy pixels'
+    Invoke-JavaCall $j.CallVoidMethodA $Buffer.Bitmap $Buffer.Update @($Buffer.Colors,0,$Side,0,0,$Side,$Side)
+    Invoke-JavaCall $j.CallVoidMethodA $Canvas $Buffer.Scale @($Scale,$Scale)
+    Invoke-JavaCall $j.CallVoidMethodA $Canvas $Buffer.Draw @($Buffer.Bitmap,[float]0,[float]0,[IntPtr]::Zero)
+}
+
 function Add-CanvasRect {
     param([Parameter(Mandatory)][IntPtr] $Canvas, [float] $Left, [float] $Top, [float] $Right, [float] $Bottom, [Parameter(Mandatory)][int] $Color)
     Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
@@ -1298,7 +1357,7 @@ Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-Na
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, Open-AudioOutput, Write-AudioOutput,
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
-    Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
+    Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
     Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,
     Test-CanvasHardware, Save-CanvasState,

@@ -89,3 +89,86 @@ Key 92 0x1000
 Key 93 0x1001
 if ($b.Pty.Log -cne "`e[O" -or $a.Pty.Log -cne "`e[I") { throw 'Incorrect focus stream' }
 'PASS host tab drag, cancellation, keyboard move, stop race, compact and wide Settings, PTY focus'
+# Exercise the actual strict-mode presenter including its first (empty) buffer.
+& {
+    Set-StrictMode -Version 3
+    $file=(Resolve-Path "$PSScriptRoot/../modules/AndroidCanvas.psm1").ProviderPath
+    $tree=[Management.Automation.Language.Parser]::ParseFile($file,[ref]$null,[ref]$null)
+    foreach ($node in $tree.EndBlock.Statements) {
+        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in 'Add-CanvasPixels','Remove-CanvasPixels') {
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+    }
+    $script:JniEnv=[IntPtr]1
+    $calls=[Collections.Generic.List[string]]::new()
+    $script:Jni=@{
+        CallVoidMethodA=1;CallStaticObjectMethodA=2
+        GetStaticObjectField=[Func[IntPtr,IntPtr,IntPtr,IntPtr]]{[IntPtr]2}
+        NewGlobalRef=[Func[IntPtr,IntPtr,IntPtr]]{param($e,$v) $calls.Add('retain');$v}
+        DeleteGlobalRef=[Action[IntPtr,IntPtr]]{param($e,$v) if ($v -ne 1) { $calls.Add('release') }}
+    }
+    function Get-JavaClass { [IntPtr]1 }
+    function Get-JavaField { [IntPtr]2 }
+    function Get-JavaMethod($type,$name) { $name }
+    function Assert-NoJavaException {}
+    function Remove-JavaLocalRef {}
+    function Get-JniFunction($name) {
+        if ($name -eq 'NewIntArray') { return [Func[IntPtr,int,IntPtr]]{[IntPtr]3} }
+        return [Action[IntPtr,IntPtr,int,int,IntPtr]]{
+            param($e,$a,$at,$n,$ptr)
+            if ($n -ne 4 -or [Runtime.InteropServices.Marshal]::ReadInt32($ptr,12) -ne 42) { throw 'Invalid transfer' }
+            $calls.Add('copy')
+        }
+    }
+    function Invoke-JavaCall($fn,$receiver,$method,$arguments) {
+        $calls.Add($method)
+        if ($method -eq 'createBitmap') { return [IntPtr]4 }
+    }
+    $buffer=@{}
+    Add-CanvasPixels 1 $buffer @(0,0,0,42) 2 1
+    Add-CanvasPixels 1 $buffer @(0,0,0,42) 2 2
+    Remove-CanvasPixels $buffer
+    Remove-CanvasPixels $buffer
+    if (($calls -join ' ') -ne 'createBitmap setDensity retain retain copy setPixels scale drawBitmap copy setPixels scale drawBitmap release release') {
+        throw "Unexpected JNI calls $calls"
+    }
+    'PASS strict Canvas first frame, bitmap reuse and idempotent release'
+}
+
+# The compiled suite stages the same PixelApp.dll as the Android builder.
+$pixelPath = Join-Path $PSScriptRoot '../Pwsh.PixelApp.dll'
+if (Test-Path $pixelPath) {
+    $type=[Reflection.Assembly]::LoadFrom((Resolve-Path $pixelPath).ProviderPath).GetType('PixelApp',$true)
+    $app=[Activator]::CreateInstance($type)
+    $session=[Activator]::CreateInstance($tabs.GetType().Assembly.GetType('PixelSession',$true))
+    foreach ($name in 'Frame','Input','Pointer','Key','Labels') {
+        $field=$session.GetType().GetField($name)
+        $field.SetValue($session,$type.GetMethod($name).CreateDelegate($field.FieldType,$app))
+    }
+    function global:Move-CanvasOrigin($canvas,$x,$y) {
+        if ($x -ne 0 -or $y -ne 250) { throw 'Incorrect letterboxing' }
+    }
+    function global:Add-CanvasPixels($canvas,$buffer,$pixels,$side,$scale) {
+        if ($side -ne 512 -or $scale -ne 2 -or $pixels.Length -ne 262144) { throw 'Incorrect pixel mapping' }
+        $buffer.Drawn=$true
+    }
+    function global:Remove-CanvasPixels($buffer) { $buffer.Released=$true }
+    $tabs.Pixel=$session
+    Open-PixelTab $tabs
+    $view=$tabs.Active
+    $state=$view.App.State
+    & $view.App.Draw $state 1 1024 1524
+    if (!$state.Buffer.Drawn -or $view.Caption -ne 'Cube') { throw 'Missing frame' }
+    foreach ($phase in 0,2) {
+        $null=& $view.App.Input $state @{Action=$phase;Pointers=1} (520+100*$phase) 770
+    }
+    if (!$app.Held) { throw 'Tab failed to capture slice' }
+    Switch-ConsoleTab -1
+    if ($app.Held -or $state.Down) { throw 'Pointer survived deactivation' }
+    Open-PixelTab $tabs
+    if ($tabs.Active -ne $view -or $tabs.Items.Count -ne 3) { throw 'Reopen duplicated tab' }
+    if (!$tabs.Close() -or !$state.Buffer.Released -or $session.Pixels) { throw 'Leaked tab resources' }
+    Open-PixelTab $tabs
+    if ($tabs.Active -eq $view -or $tabs.Active.App.Pixel -ne $session) { throw 'Reopen lost session' }
+    'PASS compiled app tab, input projection, focus cancellation, resource release and reopen'
+}

@@ -192,9 +192,30 @@ the buffer. The Android presenter holds a bitmap, one integer array and the
 image view until it detaches. It uses the activity thread, one pending
 postOnAnimation callback, and a short pin for pixel transfer. No worker,
 runspace, network access or external assets are required by the sample.
-The same state survives Workspace and re-entry within the activity. Starting
-PowerShell hands the activity to the existing console. Process restoration
-and returning from the console to this application are separate work.
+Open in tab hands the existing PixelSession to the console and selects
+its Canvas tab. Workspace → Open PowerShell makes the same handoff and
+selects the shell. The console loads SMA. The application remains compiled.
+Select the app title in the dropdown to reopen a closed view. One packaged
+app instance owns its state for the process lifetime. Closing its tab
+releases the Android bitmap and transfer array. The Canvas adapter centers
+the square frame, maps a single pointer back into logical coordinates and
+cancels capture on a second contact or loss of tab focus. The movable
+controls currently belong to the initial presentation.
+
+The native host sets DF_1_NODELETE and checks its process-local entry
+delegate before initializing CoreCLR. A warm activity receives a fresh
+presenter, JNI references and PixelSession around the retained app. The
+previous pre-runspace presenter releases its references even when the new
+activity arrives first. Run tools/Test-NativeRecreation.ps1 to check the
+emitted branches on all three architectures. These changes do not restore
+a killed process, a shell runspace or a PTY across activity destruction.
+
+Animated Canvas tabs use a one-shot timer with the draw time deducted from
+a 120 Hz target interval and a minimum 1 ms wait. The CANVAS log counts
+host draws and their mean cost over two-second intervals. This measures
+host throughput. Display presentation and vsync require separate checks.
+The CanvasDemo script still builds packed cells and submits individual
+text and rectangle runs. Its donor's packed GPU shader is separate.
 
 Cube adapts Rubiks.ps1 from the owner's porting specimens. It retains
 the vector and matrix types, cubies, face geometry and lighting. Drag a

@@ -47,7 +47,25 @@ try {
                 $marshal::ReadIntPtr($table,40) -eq [IntPtr]::Zero) { $trace.Add('launch') }
             0x50575348
         }
+        if (!$openConsole) {
+            # Recreate before the old onDestroy arrives. Both presenters
+            # run on the same UI thread and own distinct retained dialogs.
+            $old=[Activator]::CreateInstance($controller)
+            foreach ($field in $controller.GetFields()) {
+                if (!$field.IsStatic -and [Delegate].IsAssignableFrom($field.FieldType)) {
+                    $field.SetValue($old,$field.GetValue($panel))
+                }
+            }
+            $old.Begin($activity,$workspace)
+            $trace.Clear()
+        }
         $panel.Begin($activity,$workspace)
+        if (!$openConsole) {
+            if ($old.Dialog -ne [IntPtr]::Zero -or $controller::Current -ne $panel -or !$trace.Contains('release')) {
+                throw 'Overlapping activity retained a dialog'
+            }
+            $trace.RemoveRange(0,$trace.IndexOf('push'))
+        }
         if ($trace[0] -ne 'push' -or $trace[-1] -ne 'pop' -or !$trace.Contains('show') -or
             $workspace.Items.Count -or $trace.Contains('launch')) { throw 'Settings startup' }
         if (!$trace.Contains('Text size   100%')) { throw 'Missing initial text size' }

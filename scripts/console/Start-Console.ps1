@@ -59,6 +59,12 @@ Open-ConsoleTab
 if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
 function global:Update-TabFocus($Previous,$Current) {
     if ($Previous -eq $Current) { return }
+    if ($Previous.App) { $Previous.App.Since=0; Stop-LooperTimer -Name Canvas }
+    if ($Previous.App.Pixel) {
+        $Previous.App.Pixel.Pointer.Invoke(3,-1,0,0,0)
+        $Previous.App.State.Down=$false
+        $Previous.App.Pixel.Last=0
+    }
     foreach ($view in $Previous,$Current) {
         if (!$view.Pty -or !$view.Busy()) { continue }
         $sequence = $view.Model.Terminal.FocusChanged($view -eq $Current)
@@ -102,6 +108,7 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
                 Add-TerminalTab $global:ConsoleTabs $Tool
                 Start-LooperTimer -Name Terminal -Milliseconds 25
             }
+            9 { Open-PixelTab $global:ConsoleTabs }
             7 { $global:ConsoleTabs.Select($Target) }
             8 { [void]$global:ConsoleTabs.MoveTab($Target.Id,$Gap) }
             default { $global:ConsoleTabs.Cycle($Action) }
@@ -204,7 +211,9 @@ function global:Open-AppMenu {
     $global:G.Mode = 'done'
     $global:G.LastTapTicks = 0L
     $apps = $global:ConsoleTabs.Apps($env:PWSH_USER_SCRIPTS)
-    $global:AppMenu = @{ Files=(@($global:WorkspaceTools | Where-Object { $_ }) + $apps); First=0; Press=-2 }
+    $files = @($global:WorkspaceTools | Where-Object { $_ }) + $apps
+    if ($global:ConsoleTabs.Pixel) { $files = @($global:ConsoleTabs.Pixel) + $files }
+    $global:AppMenu = @{ Files=$files; First=0; Press=-2 }
     Request-WindowDraw
 }
 
@@ -226,7 +235,8 @@ function global:Show-AppMenu($Canvas) {
     $menu.Count = [Math]::Min($limit,$menu.Files.Count-$menu.First)
     for ($i=0; $i -lt $menu.Count; $i++) {
         $item = $menu.Files[$menu.First+$i]
-        if ($item -is [string]) { $labels.Add("Terminal / $item") }
+        if ($item -eq $global:ConsoleTabs.Pixel) { $labels.Add($item.Labels.Invoke()[0]) }
+        elseif ($item -is [string]) { $labels.Add("Terminal / $item") }
         else { $labels.Add("Apps / $($item.Name)") }
     }
     if ($menu.Paged) { $labels.Add('More apps   ›') }
@@ -247,6 +257,7 @@ function global:Show-AppMenu($Canvas) {
 
 Register-WindowDrawHandler {
     param($Canvas)
+    $drawStart = [Diagnostics.Stopwatch]::GetTimestamp()
     $size = Get-CanvasSize $Canvas
     $inset = Get-SystemBarInsets -Keyboard
     $global:KeyboardInset = $inset.Bottom
@@ -333,7 +344,24 @@ Register-WindowDrawHandler {
             Move-CanvasOrigin $Canvas $inset.Left $gridTop
             if ((Set-CanvasClip $Canvas 0 0 $areaW $areaH) -and !$view.Failure) {
                 $null = & $app.Draw $app.State $Canvas $areaW $areaH
-                if ($app.State.Animating) { Start-LooperTimer -Name Canvas -Milliseconds 80 }
+                if ($app.State.Animating) {
+                    # Budget the whole frame. Do not add a fixed wait after drawing.
+                    $elapsed = [Diagnostics.Stopwatch]::GetElapsedTime($drawStart).TotalMilliseconds
+                    $delay = [Math]::Max(1,[int][Math]::Floor(1000.0/120-$elapsed))
+                    Start-LooperTimer -Name Canvas -Milliseconds $delay
+                    if (!$app.Since) { $app.Since=$drawStart; $app.Frames=0; $app.DrawMs=0.0 }
+                    $app.Frames++
+                    $app.DrawMs += $elapsed
+                    $seconds = [Diagnostics.Stopwatch]::GetElapsedTime($app.Since).TotalSeconds
+                    if ($seconds -ge 2.0) {
+                        if ($app.State -is [hashtable] -and $app.State.ContainsKey('LastFps')) { $app.State.LastFps=$app.Frames/$seconds }
+                        Write-AndroidLog ('CANVAS frames={0} seconds={1:F2} meanDrawMs={2:F2}' -f $app.Frames,$seconds,($app.DrawMs/$app.Frames))
+                        $app.Since=0
+                    }
+                }
+                else {
+                    $app.Since=0
+                }
             }
         }
         catch { $view.Failure = $_.Exception.Message; Write-AndroidLog 'Canvas app draw failed' }
@@ -598,7 +626,8 @@ Register-InputHandler -Handle {
                 elseif ($row -eq 2) { Switch-ConsoleTab 5 $global:WorkspaceScript }
                 elseif ($row -lt 3+$menu.Count) {
                     $item = $menu.Files[$menu.First+$row-3]
-                    if ($item -is [string]) { Switch-ConsoleTab 6 -Tool $item }
+                    if ($item -eq $global:ConsoleTabs.Pixel) { Switch-ConsoleTab 9 }
+                    elseif ($item -is [string]) { Switch-ConsoleTab 6 -Tool $item }
                     else { Switch-ConsoleTab 5 $item }
                 }
                 else {
@@ -969,6 +998,11 @@ elseif ([IO.File]::Exists($global:PROFILE)) {
         $global:ConsoleTabs.Active.Model.Write('Error', "$($_.InvocationInfo.PositionMessage)`n$($_.Exception.Message)`n")
         Write-AndroidLog "CONSOLE profile failed: $($_.Exception.GetType().FullName)"
     }
+}
+if ($global:ConsoleTabs.Pixel) {
+    $shellTab = $global:ConsoleTabs.Active
+    Open-PixelTab $global:ConsoleTabs
+    if (!$global:ConsoleTabs.SelectPixel) { $global:ConsoleTabs.Select($shellTab) }
 }
 $global:ConsoleDirty = $true
 if ($InitialWorkspace) {

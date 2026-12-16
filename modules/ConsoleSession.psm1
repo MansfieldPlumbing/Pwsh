@@ -13,6 +13,55 @@ class ConsoleTab : WorkspaceTab {
 class CanvasTab : WorkspaceTab {
     [hashtable] $App
     [string] $Failure
+    [void] Close() {
+        if ($this.App.Pixel) {
+            $this.App.Pixel.Pointer.Invoke(3,-1,0,0,0)
+            $this.App.Pixel.Detach()
+            Remove-CanvasPixels $this.App.State.Buffer
+        }
+    }
+}
+
+function Open-PixelTab([ConsoleTabs] $Tabs) {
+    $session=$Tabs.Pixel
+    if (!$session) { throw 'No packaged pixel application' }
+    foreach ($item in $Tabs.Items) {
+        if ($item -is [CanvasTab] -and $item.App.Pixel -eq $session) { $Tabs.Select($item); return }
+    }
+    $view=[CanvasTab]::new()
+    $view.Caption=$session.Labels.Invoke()[0]
+    $view.App=@{
+        Pixel=$session
+        State=@{Session=$session;Buffer=@{};Scale=0.0;Animating=$false;Down=$false}
+        Draw={
+            param($state,$canvas,$width,$height)
+            $side=[Math]::Min([double]$width,[double]$height)
+            $state.Scale=$side/$state.Session.Width
+            $state.Left=($width-$side)*0.5
+            $state.Top=($height-$side)*0.5
+            $state.Animating=$state.Session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
+            Move-CanvasOrigin $canvas $state.Left $state.Top
+            Add-CanvasPixels $canvas $state.Buffer $state.Session.Pixels $state.Session.Width $state.Scale
+        }
+        Input={
+            param($state,$event,$x,$y)
+            if ($event.Type -eq 'key') { return $state.Session.Key.Invoke($event.KeyCode,$event.Action,$event.MetaState) }
+            if ($state.Scale -le 0) { return $false }
+            $action=$event.Action
+            if ($event.Pointers -gt 1) { $action=3 }
+            $px=($x-$state.Left)/$state.Scale
+            $py=($y-$state.Top)/$state.Scale
+            if ($action -eq 0) {
+                $state.Down=$px -ge 0 -and $py -ge 0 -and $px -lt $state.Session.Width -and $py -lt $state.Session.Height
+            }
+            if (!$state.Down -or $action -notin 0,1,2,3) { return $false }
+            $state.Session.Pointer.Invoke($action,0,$px,$py,[Environment]::TickCount64)
+            if ($action -in 1,3) { $state.Down=$false }
+            return $true
+        }
+    }
+    $session.Attach(512,512)
+    $Tabs.Add($view)
 }
 
 class TerminalTab : WorkspaceTab {
@@ -246,5 +295,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-PixelTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission
