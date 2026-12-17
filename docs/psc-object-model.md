@@ -39,6 +39,32 @@ Revocation denies further use through the revoked relationship. It cannot retrac
 4. Share an arena extent between two participants, acquire another extent, revoke one relationship and verify the independent interest remains valid. Simulate a stalled borrower and confirm the storage cannot be recycled prematurely.
 5. Reattach a presenter after host recreation. Acquire a new attachment and reject obsolete input. The session generation in the [presenter contract](session-contract.md) is scoped to execution continuity and prescribes no HandleTable encoding.
 
+## Inspect the graphics contracts
+
+Run from the Pwsh checkout in PowerShell 7.7 with [PSC fb976ec](https://github.com/MansfieldPlumbing/PSC/commit/fb976ec7d231b19ad8a4755e6ab553dd1d3a9bb5) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
+
+```powershell
+$compiler = (Resolve-Path ../psc/PSC.ps1).Path
+$directory = Join-Path ([IO.Path]::GetTempPath()) ("psc-faculties-" + [guid]::NewGuid())
+& $compiler -Mode BuildRuntime -RuntimeDirectory $directory
+$api = & $compiler -Mode Api
+$project = $api.OpenSemanticIndex((Resolve-Path ./scripts/graphics).Path).Refresh()
+$runtime = $api.OpenRuntime($directory)
+try {
+    $types = $project.Units.Where({ $_.Kind -eq 'class' })
+    $contracts = $runtime.Contracts($project, $types)
+    $app = $contracts.Where({ $_.Name -ceq 'PixelApp' })[0]
+    $app.Members.Where({ $_.Name -ceq 'Move' })[0].ResultReference.Definition.Name
+} finally {
+    $runtime.Close()
+}
+./tools/Test-PscContracts.ps1 -PscPath $compiler -RuntimeDirectory $directory
+```
+
+The result should be `RubiksTwist`. Select related types in one call so STS can resolve their relationships together. After a refresh, select units from the new snapshot or continue using the old project and its units together. Release returned objects when done so the collectible runtime can unload.
+
+This path inspects class and enum declarations from retained PowerShell syntax. It does not run the application, prove that every method can be lowered, or establish native reflection without SMA.
+
 ## Evidence and limits
 
 Subsystem revision 2c8dd80454a46db0174fe5d6cf5cec4e64e1d9fb provides relevant prior art under src/runspace/Vom. HandleAllocator.cs demonstrates one local slot encoding. Slot.cs separates switching code from draining existing callers. Ps.cs distinguishes cooperative cancellation, interruption and quarantine. These precedents do not certify PSC's implementation.
