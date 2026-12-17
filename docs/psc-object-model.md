@@ -41,7 +41,7 @@ Revocation denies further use through the revoked relationship. It cannot retrac
 
 ## Inspect the graphics contracts
 
-Run from the Pwsh checkout in PowerShell 7.7 with [PSC fb976ec](https://github.com/MansfieldPlumbing/PSC/commit/fb976ec7d231b19ad8a4755e6ab553dd1d3a9bb5) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
+Run from the Pwsh checkout in PowerShell 7.7 with [PSC 51d5fdd](https://github.com/MansfieldPlumbing/PSC/commit/51d5fdd7aed6eca927197343b9e41220bdb1dfe4) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
 
 ```powershell
 $compiler = (Resolve-Path ../psc/PSC.ps1).Path
@@ -63,7 +63,22 @@ try {
 
 The result should be `RubiksTwist`. Select related types in one call so STS can resolve their relationships together. After a refresh, select units from the new snapshot or continue using the old project and its units together. Release returned objects when done so the collectible runtime can unload.
 
-This path inspects class and enum declarations from retained PowerShell syntax. It does not run the application, prove that every method can be lowered, or establish native reflection without SMA.
+### Compose functions without a class declaration
+
+Inside the same runtime session, select the operations that belong together. For example, the console already supplies scrolling, hit testing and action dispatch.
+
+```powershell
+$console = $api.OpenSemanticIndex((Resolve-Path ./scripts/console).ProviderPath).Refresh()
+$operations = $console.Find('^global:(Move-SettingsViewport|Get-SettingsHit|Invoke-SettingsAction)$')
+$settings = $runtime.Compose($console, 'SettingsInteraction', $operations)
+$settings.Members | Select-Object Name, ParameterNames
+```
+
+The name labels the composition. The selected units determine membership and order. A function can participate in several compositions, including ones that span files in the same snapshot. PSC uses the managed compiler's function projection and returns an STS `ScriptTypeContract` with static operations. The compiler models pipeline output as `object[]`. Parameter declarations carry the input types.
+
+Select direct top-level functions with fixed declarations. Case-insensitive duplicate operation names, filters, dynamic parameters and stale units fail acquisition. Keep the source units for navigation. The projected members contain copies of the syntax.
+
+Inspection leaves the application idle. The contract describes signatures only. Body lowering, script state, dependencies and native reflection without SMA still require separate verification.
 
 ## Evidence and limits
 

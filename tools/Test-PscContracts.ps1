@@ -54,6 +54,62 @@ try {
         [IO.File]::Delete($file)
         $dir.Delete()
     }
+
+    $dir = [IO.Directory]::CreateTempSubdirectory('psc-compose-')
+    $first = Join-Path $dir.FullName 'scalar.ps1'
+    $second = Join-Path $dir.FullName 'curve.ps1'
+    try {
+        [IO.File]::WriteAllText($first, @'
+throw 'do not load'
+function Interpolate([double]$a, [double]$b, [double]$t) { $a + ($b - $a) * $t }
+function Reset-State {}
+'@)
+        [IO.File]::WriteAllText($second, @'
+throw 'do not load'
+function Sample-Curve { param([double[]]$points, [double]$t) throw 'do not call' }
+function reset-state {}
+filter Pass-Through { $_ }
+'@)
+        $catalog = $api.OpenSemanticIndex($dir.FullName)
+        $source = $catalog.Refresh()
+        $selection = @($source.Find('^Sample-Curve$')[0], $source.Find('^Interpolate$')[0])
+        $newer = $catalog.Refresh()
+        [IO.File]::Delete($first)
+        [IO.File]::Delete($second)
+        $geometry = $runtime.Compose($source, 'Geometry', $selection)
+        $sample, $lerp = $geometry.Members
+        if ($geometry.GetType() -ne $app.GetType() -or $geometry.Name -cne 'Geometry' -or
+            $geometry.Members.Length -ne 2 -or $sample.Name -cne 'Sample-Curve' -or $lerp.Name -cne 'Interpolate' -or
+            !$sample.Operation -or !$sample.Static -or !$lerp.Operation -or !$lerp.Static -or
+            ($sample.ParameterNames -join ',') -cne 'points,t' -or $sample.ParameterReferences[0].Rank -ne 1 -or
+            ($lerp.ParameterNames -join ',') -cne 'a,b,t' -or $lerp.ParameterReferences[2].ClrIdentity -cne [double].AssemblyQualifiedName) {
+            throw 'Composed operation order or signatures changed.'
+        }
+        $scalar = $runtime.Compose($source, 'Animation', @($selection[1]))
+        if ($scalar.Members.Length -ne 1 -or $scalar.Members[0].Name -cne 'Interpolate') { throw 'Operation reuse failed.' }
+        try { $null = $runtime.Compose($newer, 'Geometry', $selection); throw 'Accepted stale functions.' }
+        catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Unit belongs to a different project snapshot')) { throw } }
+        try { $null = $runtime.Compose($source, 'State', $source.Find('(?i)^Reset-State$')); throw 'Accepted a case collision.' }
+        catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Duplicate operation')) { throw } }
+        try { $null = $runtime.Compose($source, 'Pipeline', $source.Find('^Pass-Through$')); throw 'Accepted a filter.' }
+        catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Composition requires ordinary top-level functions')) { throw } }
+        'PASS cross-file function composition, reuse, typed signatures, snapshot, collision and filter checks'
+    }
+    finally {
+        [IO.File]::Delete($first)
+        [IO.File]::Delete($second)
+        $dir.Delete()
+    }
+
+    $console = $api.OpenSemanticIndex((Resolve-Path "$PSScriptRoot/../scripts/console").ProviderPath).Refresh()
+    $operations = $console.Find('^global:(Move-SettingsViewport|Get-SettingsHit|Invoke-SettingsAction)$')
+    $settings = $runtime.Compose($console, 'SettingsInteraction', $operations)
+    $hit = $settings.Members.Where({ $_.Name -ceq 'global:Get-SettingsHit' })[0]
+    if ($settings.Members.Length -ne 3 -or ($hit.ParameterNames -join ',') -ine 'X,Y' -or
+        $hit.ParameterReferences[0].ClrIdentity -cne [single].AssemblyQualifiedName) {
+        throw 'Lost console settings operations or hit coordinates.'
+    }
+    'PASS existing console settings operations and hit coordinates'
 }
 finally { $runtime.Close() }
 try { $null = $runtime.Contracts($project, $types); throw 'Accepted a closed runtime.' }
