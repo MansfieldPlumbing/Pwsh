@@ -38,7 +38,17 @@ try {
     $dir = [IO.Directory]::CreateTempSubdirectory('psc-sts-')
     $file = Join-Path $dir.FullName 'retained.ps1'
     try {
-        [IO.File]::WriteAllText($file, "throw 'never execute'`nenum Shade { Red; Blue }`nclass Paint { [Shade] `$Color }")
+        [IO.File]::WriteAllText($file, @'
+throw 'never execute'
+enum Shade { Red; Blue }
+class Paint {
+    [Shade] $Color
+    [int] $X
+    [long] $Y
+    [int32] $Z
+    [uint32] $Unsigned
+}
+'@)
         $retained = $api.OpenSemanticIndex($dir.FullName).Refresh()
         $selected = $retained.Units.Where({ $_.Kind -ceq 'class' })
         [IO.File]::Delete($file)
@@ -49,6 +59,68 @@ try {
         try { $null = $runtime.Contracts($retained, @($selected[0],$selected[0])); throw 'Accepted duplicate declarations.' }
         catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Duplicate declaration')) { throw } }
         'PASS inert acquisition after source removal, enum identity and duplicate rejection'
+
+        # Use the same loaded STS and HandleTable faculties as the acquired definition.
+        $contractType = $pair[1].GetType()
+        $fields = $pair[1].Members[1..3]
+        $reference = $fields[0].ResultReference.GetType()
+        $i32 = $reference::Signed(32)
+        $i64 = $reference::Signed(64)
+        if ($i32.ClrIdentity -or $i64.ClrIdentity -or $reference::Same($i32,$i64) -or
+            !$reference::Same($i32,$fields[0].ResultReference) -or
+            !$reference::Same($i64,$fields[1].ResultReference) -or
+            !$reference::Same($i32,$fields[2].ResultReference) -or
+            $reference::ManagedScalar($i32) -ne [int] -or $reference::ManagedScalar($i64) -ne [long]) {
+            throw 'Signed scalar or adapter identity mismatch.'
+        }
+        $impostor = $reference::new()
+        $impostor.Spelling = 'I32'
+        foreach ($bad in @($impostor,$pair[1].Members[4].ResultReference,$pair[1].Members[0].ResultReference)) {
+            try { $null = $contractType::ScalarStorageWidth($bad); throw 'Accepted non-scalar.' }
+            catch { if ($_.Exception.GetBaseException() -isnot [NotSupportedException]) { throw } }
+        }
+        $record = $contractType::new()
+        $record.Members = $fields
+        foreach ($field in $fields) { $field.ResultReference.ClrIdentity = $null }
+        if ($contractType::SealStorageLayout($record) -ne 6 -or
+            (($fields | ForEach-Object { $contractType::StorageFieldSlot($record,$_) }) -join ',') -ne '0,2,4') {
+            throw 'Mixed signed storage layout changed.'
+        }
+        $reflection = $contractType.Assembly.GetType('ScriptTypeReflection',$true)
+        $handles = $reflection.GetMethod('AllocateInstance').GetParameters()[0].ParameterType
+        $space = $handles::Create(4)
+        $descriptor = $handles::Register($space,0,$record,$contractType,$null)
+        try {
+            $instance = $reflection::AllocateInstance($space,0,$descriptor)
+            $lease = $handles::OpenStorage($space,$instance,$descriptor)
+            try {
+                if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64) -ne 0) { throw 'Expected zero initialization.' }
+                foreach ($value in [int]::MinValue,[int]::MaxValue) {
+                    $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32,$value)
+                    if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32) -ne $value) { throw 'I32 mismatch.' }
+                }
+                foreach ($value in [long]::MinValue,[long]::MaxValue) {
+                    $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64,$value)
+                    if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64) -ne $value) { throw 'I64 mismatch.' }
+                }
+                try { $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32,2147483648L); throw 'Accepted I32 overflow.' }
+                catch { if ($_.Exception.GetBaseException() -isnot [OverflowException]) { throw } }
+                if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32) -ne [int]::MaxValue) { throw 'Overflow changed storage.' }
+                $twin = $contractType::new()
+                $twin.Members = $fields
+                $null = $contractType::SealStorageLayout($twin)
+                try { $null = $reflection::ReadFieldScalar($space,$lease,$descriptor,$twin,$fields[0],$i32); throw 'Accepted different definition.' }
+                catch { if ($_.Exception.GetBaseException() -isnot [InvalidCastException]) { throw } }
+                $null = $handles::Revoke($space,$instance)
+                try { $null = $handles::OpenStorage($space,$instance,$descriptor); throw 'Reopened withdrawn storage.' }
+                catch { if (!$_.Exception.GetBaseException().Message.Contains('revoked or stale')) { throw } }
+            } finally {
+                $handles::Close($space,$lease)
+                $null = $handles::Revoke($space,$instance)
+            }
+            if ($handles::State($space,$instance) -ne 'Stale') { throw 'Retired storage still live.' }
+        } finally { $null = $handles::Revoke($space,$descriptor) }
+        'PASS STS I32/I64 identity, alignment, limits, overflow, definition checks and withdrawal without CLR names'
     }
     finally {
         [IO.File]::Delete($file)
