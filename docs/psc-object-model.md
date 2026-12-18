@@ -41,7 +41,7 @@ Revocation denies further use through the revoked relationship. It cannot retrac
 
 ## Inspect the graphics contracts
 
-Run from the Pwsh checkout in PowerShell 7.7 with [PSC 51d5fdd](https://github.com/MansfieldPlumbing/PSC/commit/51d5fdd7aed6eca927197343b9e41220bdb1dfe4) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
+Run from the Pwsh checkout in PowerShell 7.7 with [PSC 5e3aef8](https://github.com/MansfieldPlumbing/PSC/commit/5e3aef8f9b96208d1c13e0554f0f1cdaee6abcbb) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
 
 ```powershell
 $compiler = (Resolve-Path ../psc/PSC.ps1).Path
@@ -62,6 +62,37 @@ try {
 ```
 
 The result should be `RubiksTwist`. Select related types in one call so STS can resolve their relationships together. After a refresh, select units from the new snapshot or continue using the old project and its units together. Release returned objects when done so the collectible runtime can unload.
+
+### Interactive projects
+
+Run these commands from the Pwsh checkout with the compiler path set as above. The call runs the PSC console inside the current PowerShell runspace. It leaves the host prompt and working directory alone.
+
+```powershell
+$api = & $compiler -Mode Api
+$api.EnterSession($false)
+```
+
+At the PSC prompt, enter the following lines one at a time.
+
+```text
+Project ./scripts/console/Start-Console.ps1
+Find *Settings*
+global:Get-SettingsHit
+Read
+..
+Project ./scripts/graphics
+Find *Twist*
+Diagnostics
+..
+Modes
+Exit
+```
+
+Quote paths containing spaces. A bare script path opens just that file. A directory selects its PowerShell source inventory. The prompt shows the file stem or directory name and the focused declaration. Use Tab for completion, `?` for the current context and `..` to leave a selection. Only the explicit `PS` escape passes input to the host for execution.
+
+For STS inspection, use `Runtime "absolute path to a trusted matching build"` once per session. In the console project try `Compose SettingsInteraction global:Move-SettingsViewport global:Get-SettingsHit global:Invoke-SettingsAction`. In the graphics project try `Contract RubiksTwist`. The runtime is optional for navigation. `Modes` reports compiler interfaces and their parameters. It makes no per-operation lowering decisions.
+
+Returning to the same path uses the retained snapshot, even after a disk edit. Use `Refresh` to acquire a new revision and `Diagnostics` to inspect findings. `Exit` or end of input releases the session's references and closes its runtime. From PowerShell, use `$api.EnterProject($path)`, `$api.ProjectUnits('*Settings*')` and `$api.Project()` for typed results. Use `$api.CloseSession()` when finished.
 
 ### Compose functions without a class declaration
 

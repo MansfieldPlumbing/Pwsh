@@ -115,3 +115,65 @@ finally { $runtime.Close() }
 try { $null = $runtime.Contracts($project, $types); throw 'Accepted a closed runtime.' }
 catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Faculty selection session is closed.')) { throw } }
 'PASS closed runtime refused acquisition'
+
+# The console and API share snapshots. Opening one file must leave its neighbors alone.
+$dir = [IO.Directory]::CreateTempSubdirectory('psc session ')
+$one = Join-Path $dir.FullName 'First.ps1'
+$two = Join-Path $dir.FullName 'Second.ps1'
+$before = (Get-Location).Path
+try {
+    [IO.File]::WriteAllText($one, "throw 'never execute'`nfunction Blend([double] `$x){ `$x }")
+    [IO.File]::WriteAllText($two, "throw 'never execute'`nclass Surface { [int] `$Width }")
+    $null = $api.SessionStep('Runtime "' + $RuntimeDirectory + '"')
+    $null = $api.SessionStep('Project "' + $one + '"')
+    $original = $api.Project()
+    if ($api.SessionPrompt() -cne 'First> ' -or $original.Files.Count -ne 1 -or
+        $api.ProjectUnits('Surface').Length -or 'Read Blend' -notin $api.SessionComplete('Read Bl')) {
+        throw 'Single file selection or completion failed.'
+    }
+    $null = $api.SessionStep('Blend')
+    if ($api.SessionPrompt() -cne 'First\Blend> ' -or $api.SessionStep('Read')[0] -notlike 'function Blend*') {
+        throw 'Unit focus or retained read failed.'
+    }
+    $null = $api.SessionStep('..')
+    if ('Mix' -notin $api.SessionStep('Compose Mix Blend')) { throw 'Session composition failed.' }
+    $blend = $api.SelectUnit('Blend')
+    $mix = $api.InspectContract('Mix', @($blend))
+    if ($mix.Members[0].ParameterReferences[0].ClrIdentity -cne [double].AssemblyQualifiedName) {
+        throw 'Typed session contract lost the scalar input type.'
+    }
+    $null = $api.SessionStep('"' + $two + '"')
+    if ('Surface' -notin $api.SessionStep('Contract Surface')) { throw 'Session type inspection failed.' }
+    [IO.File]::WriteAllText($one, 'function Updated {}')
+    if (![object]::ReferenceEquals($original, $api.EnterProject($one)) -or !$api.ProjectUnits('Blend').Length) {
+        throw 'Returning to the project reacquired it.'
+    }
+    try { $null = $api.EnterProject("$one.missing"); throw 'Missing project accepted.' }
+    catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Semantic index requires')) { throw } }
+    if (![object]::ReferenceEquals($original, $api.Project())) { throw 'Failed switch lost the current project.' }
+    $null = $api.SessionStep('Refresh')
+    if ($api.Project().SourceRevision -ne 2 -or !$api.ProjectUnits('Updated').Length -or
+        !$original.Find('^Blend$').Length) { throw 'Refresh violated snapshot isolation.' }
+    try { $null = $api.InspectContract('Mix', @($blend)); throw 'Accepted stale session selection.' }
+    catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Unit belongs to a different project snapshot')) { throw } }
+    [IO.File]::WriteAllText($two, 'function Unfinished {')
+    $null = $api.EnterProject($two)
+    $null = $api.SessionStep('Refresh')
+    if (!($api.SessionStep('Diagnostics') -like 'ParseFailure *')) { throw 'Missing source diagnostic.' }
+    $null = $api.SessionStep('..')
+    if ($api.SessionPrompt() -cne 'PSC> ' -or !($api.SessionStep('Modes') -like 'Compile *')) {
+        throw 'Root navigation or compiler mode discovery failed.'
+    }
+    $last = $api.EnterProject($one)
+    $null = $api.SessionStep('Exit')
+    if ((Get-Location).Path -cne $before -or [object]::ReferenceEquals($last, $api.EnterProject($one))) {
+        throw 'Host location or session cleanup failed.'
+    }
+    'PASS project prompts, single-file acquisition, navigation, completion, STS, switching, refresh and exit'
+}
+finally {
+    $api.CloseSession()
+    [IO.File]::Delete($one)
+    [IO.File]::Delete($two)
+    $dir.Delete()
+}
