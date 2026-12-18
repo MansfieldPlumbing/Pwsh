@@ -87,6 +87,27 @@ filter Pass-Through { $_ }
         }
         $scalar = $runtime.Compose($source, 'Animation', @($selection[1]))
         if ($scalar.Members.Length -ne 1 -or $scalar.Members[0].Name -cne 'Interpolate') { throw 'Operation reuse failed.' }
+        $memberType = $lerp.GetType()
+        $other = $scalar.Members[0]
+        $fresh = $runtime.Compose($newer, 'Geometry', $newer.Find('^Interpolate$')).Members[0]
+        if (![object]::ReferenceEquals($source.SourceOf($sample), $selection[0]) -or
+            ![object]::ReferenceEquals($source.SourceOf($lerp), $selection[1]) -or
+            ![object]::ReferenceEquals($source.SourceOf($other), $selection[1]) -or
+            !$memberType::SameSource($lerp,$other) -or !$memberType::SameSource($lerp,$fresh) -or
+            $memberType::SameSource($lerp,$sample) -or $memberType::SameSource($frame,$frame) -or
+            $lerp.SourceFile -cne 'scalar.ps1' -or $lerp.SourceLine -ne 2 -or $lerp.SourceOffset -le 0 -or
+            [Convert]::ToHexString($lerp.SourceSha256) -ine $source.Sources.Where({$_.File -eq 'scalar.ps1'})[0].Sha256) {
+            throw 'Source coordinates or live STS relationship lost after removing the files.'
+        }
+        try { $null = $newer.SourceOf($lerp); throw 'Accepted a member from a different snapshot.' }
+        catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Unit belongs to a different project snapshot')) { throw } }
+        $twins = $source.Find('(?i)^Reset-State$')
+        $left = $runtime.Compose($source,'Left',@($twins[0])).Members[0]
+        $right = $runtime.Compose($source,'Right',@($twins[1])).Members[0]
+        if ($memberType::SameSource($left,$right) -or ![object]::ReferenceEquals($source.SourceOf($right),$twins[1])) {
+            throw 'Conflated same-name functions across files.'
+        }
+        'PASS STS source coordinates, exact reverse lookup, same-name separation and stale rejection'
         try { $null = $runtime.Compose($newer, 'Geometry', $selection); throw 'Accepted stale functions.' }
         catch { if (!$_.Exception.GetBaseException().Message.StartsWith('Unit belongs to a different project snapshot')) { throw } }
         try { $null = $runtime.Compose($source, 'State', $source.Find('(?i)^Reset-State$')); throw 'Accepted a case collision.' }

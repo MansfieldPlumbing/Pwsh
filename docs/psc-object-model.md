@@ -41,7 +41,7 @@ Revocation denies further use through the revoked relationship. It cannot retrac
 
 ## Inspect the graphics contracts
 
-Run from the Pwsh checkout in PowerShell 7.7 with [PSC 825a952](https://github.com/MansfieldPlumbing/PSC/commit/825a9520234a31c992d469d09be634f4f11f4b04) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
+Run from the Pwsh checkout in PowerShell 7.7 with [PSC 10ac031](https://github.com/MansfieldPlumbing/PSC/commit/10ac031e80c6971f0864fc4000c0054b042874bc) or a compatible successor. Set the compiler path to your trusted checkout. Build the runtime once in a fresh directory for this source and host revision. Reuse that directory for inspection. Keep each project alive while navigating it.
 
 ```powershell
 $compiler = (Resolve-Path ../psc/PSC.ps1).Path
@@ -114,6 +114,17 @@ $settings.Members | Select-Object Name, ParameterNames
 ```
 
 The name labels the composition. The selected units determine membership and order. A function can participate in several compositions, including ones that span files in the same snapshot. PSC uses the managed compiler's function projection and returns an STS `ScriptTypeContract` with static operations. The compiler models pipeline output as `object[]`. Parameter declarations carry the input types.
+
+With the originating project retained, follow a member directly back into navigation.
+
+```powershell
+$member = $settings.Members[0]
+$unit = $console.SourceOf($member)
+$unit.Callees()
+[Convert]::ToHexString($member.SourceSha256)
+```
+
+The link to the unit is weak. SourceFile, SourceSha256, SourceLine and SourceOffset remain on the in-memory STS member independently of that link. The member type's static SameSource comparison checks relative file, digest and offset within the same project lineage. It cannot authenticate a build or establish that two projects are the same. A new snapshot rejects the old member even when its source bytes match.
 
 Select direct top-level functions with fixed declarations. Case-insensitive duplicate operation names, filters, dynamic parameters and stale units fail acquisition. Keep the source units for navigation. The projected members contain copies of the syntax.
 
